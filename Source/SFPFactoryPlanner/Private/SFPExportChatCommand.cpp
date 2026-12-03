@@ -174,7 +174,7 @@ EExecutionStatus ASFPExportChatCommand::ExecuteCommand_Implementation(
 			TEXT("Export complete: %d recipes, %d items, %d machines, %d transport tiers, warnings: %d"),
 			Result.RecipeCount, Result.ItemCount, Result.MachineCount, Result.TransportCount, Result.WarningCount);
 	Sender->SendChatMessage(
-		ExportSummary,
+		SFPLocalization::Translate(ExportSummary),
 		FLinearColor::Green);
 	Sender->SendChatMessage(
 		FString::Printf(TEXT("File: %s"), *Result.FilePath),

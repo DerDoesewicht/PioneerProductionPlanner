@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 #include "FGRemoteCallObject.h"
 #include "SFPSharedPlanTypes.h"
+#include "SFPBuildChecklistTypes.h"
 #include "SFPPlannerRemoteCallObject.generated.h"
 
 class AFGPlayerController;
@@ -50,6 +51,13 @@ public:
 		FString& OutError);
 	/** Requests live resource-node totals and occupancy from the authoritative world. */
 	static bool RequestResourceNodeInventory(AFGPlayerController* PlayerController, FString& OutError);
+
+	static bool RequestBuildCounts(AFGPlayerController* Player, int32 RequestId,
+		const FString& ProjectId, bool bCaptureBaseline, const FVector& Center, float RadiusMeters, const TArray<FSFPBuildQuery>& Queries, FString& Error);
+	UFUNCTION(Server, Reliable)
+	void ServerRequestBuildCounts(int32 RequestId, const FString& ProjectId, bool bCaptureBaseline, FVector Center, float RadiusMeters, const TArray<FSFPBuildQuery>& Queries);
+	UFUNCTION(Client, Reliable)
+	void ClientReceiveBuildCounts(int32 RequestId, const TArray<int32>& Counts, const FString& Error);
 
 	UFUNCTION(Client, Reliable)
 	void ClientOpenPlanner();
@@ -159,6 +167,7 @@ private:
 	void ResetSharedPlanUpload();
 	void ResetSharedPlanDownload();
 
+	double LastBuildScanRequestSeconds = -100.0;
 	FString PendingUploadTransferId;
 	FString PendingUploadName;
 	FString PendingUploadJson;

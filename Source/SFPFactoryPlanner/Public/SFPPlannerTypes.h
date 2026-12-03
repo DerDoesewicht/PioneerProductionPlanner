@@ -59,8 +59,18 @@ struct FSFPMachinePlanSettings
 	double ClockPercent = 100.0;
 	/** Somersloops installed per physical machine. */
 	int32 SomersloopCount = 0;
+	/** Manual final output multiplier; independent of installed sloop count. */
+	bool bOverrideProductionBoost = false;
+	double ProductionBoostOverride = 1.0;
+	/** Distribute the required clock equally within this recipe/machine group. */
+	bool bBalanceClocks = false;
 	/** Optional burner fuel selection. Empty means deterministic automatic selection. */
 	FString FuelClassPath;
+	/** Explicit clock edits override automatic packing, including an explicit 100%. */
+	bool bManualClock = false;
+	/** Plan-wide default, stored only under DefaultsKey() in the settings map. */
+	bool bAutoOverclock = false;
+	static FString DefaultsKey() { return TEXT("__planner_defaults__"); }
 };
 
 /** Available deposits for one raw resource when more than one purity is used. */
@@ -290,6 +300,10 @@ struct FSFPAlienPowerAugmenterOption
 /** User selections for a net-power production plan. Empty class paths mean automatic selection. */
 struct FSFPPowerPlanRequest
 {
+    /** Supplied materials are already delivered; no upstream extraction is charged. */
+    bool bEnforceInputLimits = true;
+    TSet<FString> SupplementedInputPaths;
+    TMap<FString, double> SuppliedInputRates;
 	double TargetNetPowerMW = 1000.0;
 	double ReservePercent = 10.0;
 	bool bOnlyAvailable = true;
@@ -308,6 +322,7 @@ struct FSFPPowerPlanRequest
 	double EstimatedConnectionLengthMeters = 10.0;
 	FString SelectedConveyorClassPath;
 	FString SelectedConveyorLiftClassPath;
+    FString SelectedPipelineClassPath;
 };
 
 struct FSFPConstructionCost
@@ -320,10 +335,18 @@ struct FSFPConstructionCost
 
 struct FSFPPlanNode
 {
+    /** Zero is the original plan; positive IDs identify explicitly added processing branches. */
+    int32 ByproductGroup = 0;
+    FString ByproductSourceName;
 	int32 Id = INDEX_NONE;
 	ESFPPlanNodeType Type = ESFPPlanNodeType::Source;
 	/** User-maintained construction progress; it never changes solver output. */
 	bool bCompleted = false;
+	/** Checklist counts are separate from the solver's required BuiltMachineCount. */
+	int32 ObservedBuildCount = 0;
+	int32 ManualBuildCorrection = 0;
+	bool bBuildProgressInitialized = false;
+	bool bIncludeExistingBuilds = false;
 	int32 Depth = 0;
 	FString Title;
 	FString Detail;
@@ -339,8 +362,14 @@ struct FSFPPlanNode
 	int32 FullClockMachineCount = 0;
 	/** Configured maximum clock for this machine group. */
 	double ConfiguredClockPercent = 100.0;
+	/** Actual equal clock, or zero for the original packed distribution. */
+	double BalancedClockPercent = 0.0;
+	bool bBalanceClocks = false;
+	bool bOverrideProductionBoost = false;
 	/** Clock of the final partially-loaded machine, or 0 when none is needed. */
 	double PartialClockPercent = 0.0;
+	/** Runtime-verified overclock limit for a graph-only alternative; 0 means unknown. */
+	double AlternativeMaxClockPercent = 0.0;
 	/** Optional 100%-clock-equivalent upper bound imposed by a mixed source selection. */
 	double MaximumMachineCount = 0.0;
 	/** Relative material-balance cost; mixed-source fallback supply is deliberately expensive. */
@@ -355,6 +384,8 @@ struct FSFPPlanNode
 	FString FuelForm;
 	double FuelEnergyValueMJ = 0.0;
 	double FuelRatePerMinute = 0.0;
+	/** Runtime-only fuel demand expanded while building the seed graph. */
+	double SeedFuelRatePerMinute = 0.0;
 	int32 InfrastructureCount = 0;
 	/** Buildable attachments whose construction costs scale with the whole machine count. */
 	TArray<FString> AdditionalBuildableClassPaths;
@@ -379,12 +410,26 @@ struct FSFPPlanEdge
 struct FSFPPlanSupply
 {
     FString ItemClassPath, DisplayName, Form;
+    FString SupplementRecipeClassPath;
     int32 Lines = 1;
     double RatePerLine = 150.0;
 };
 
 struct FSFPPlanResult
 {
+    /** Stable identity only. Personal viewport data stays in local settings. */
+    FString ViewStateId;
+    double ByproductGrossPowerMW = 0.0;
+    int32 ByproductGeneratorCount = 0;
+	bool bBuildListVisible = true;
+	FString BuildProjectId;
+	bool bBuildProjectStarted = false;
+	bool bHasBuildArea = false;
+	FVector BuildAreaCenter = FVector::ZeroVector;
+	double BuildAreaRadiusMeters = 500.0;
+	double BuildListOpacity = 0.25;
+    bool bPowerFromInputs = false;
+    bool bPowerAllowAdditionalInputs = false;
     bool bInputPlanning = false;
     bool bInputFeasible = true;
     bool bEnforceSupplyLimits = true;
@@ -392,6 +437,7 @@ struct FSFPPlanResult
     TArray<FSFPPlanTarget> InputPlanningTargets;
     TMap<FString, double> FixedOutputRates;
     TMap<FString, double> SuppliedInputRates;
+    TSet<FString> SupplementedInputPaths;
 
 	bool bSuccess = false;
 	FString ErrorMessage;
@@ -474,6 +520,7 @@ struct FSFPPlanResult
 	FString SelectedConveyorDisplayName;
 	double SelectedConveyorCapacityPerMinute = 0.0;
 	FString SelectedConveyorLiftClassPath;
+    FString SelectedPipelineClassPath;
 	FString SelectedConveyorLiftDisplayName;
 	double SelectedConveyorLiftCapacityPerMinute = 0.0;
 	double EstimatedConnectionLengthMeters = 10.0;
@@ -484,4 +531,15 @@ struct FSFPPlanResult
 	double EstimatedConveyorMeters = 0.0;
 	double EstimatedPipelineMeters = 0.0;
 	TArray<FString> Warnings;
+};
+
+/** A direct recipe suggestion; preview solves the additional ingredient supply chains. */
+struct FSFPByproductSuggestion
+{
+    FString RecipePath;
+    FString RecipeName;
+    FSFPPlanTarget Target;
+    TArray<FSFPPlannerItemRate> Inputs;
+    TArray<FSFPPlannerItemRate> Outputs;
+    int32 AdditionalInputKinds = 0;
 };

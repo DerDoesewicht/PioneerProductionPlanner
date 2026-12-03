@@ -4,6 +4,8 @@
 
 #include "SFPPlannerHotkey.h"
 #include "SFPPlannerUI.h"
+#include "SFPBuildChecklist.h"
+#include "SFPBuildScan.h"
 
 #include "Engine/Engine.h"
 #include "Engine/World.h"
@@ -57,6 +59,17 @@ public:
 
 	virtual bool HandleKeyDownEvent(FSlateApplication& SlateApp, const FKeyEvent& InKeyEvent) override
 	{
+        // Preserve a user's planner binding if it uses the same chord.
+        if (!InKeyEvent.IsRepeat() && !SFPPlannerHotkey::IsCaptureInProgress()
+            && !SFPPlannerHotkey::Matches(InKeyEvent)
+            && InKeyEvent.IsAltDown() && !InKeyEvent.IsControlDown()
+            && !InKeyEvent.IsShiftDown() && !InKeyEvent.IsCommandDown()
+            && (InKeyEvent.GetKey() == EKeys::PageUp || InKeyEvent.GetKey() == EKeys::PageDown))
+        {
+            return FSFPBuildChecklist::StepHUDPage(FindLocalPlannerController(),
+                InKeyEvent.GetKey() == EKeys::PageUp ? -1 : 1);
+        }
+
 		if (InKeyEvent.IsRepeat()
 			|| SFPPlannerHotkey::IsCaptureInProgress()
 			|| !SFPPlannerHotkey::Matches(InKeyEvent))
@@ -119,7 +132,7 @@ void FSFPFactoryPlannerModule::StartupModule()
 		UE_LOG(
 			LogSFPFactoryPlanner,
 			Display,
-			TEXT("Pioneer Production Planner 1.5.2 loaded on dedicated server; client-only Slate input disabled"));
+			TEXT("Pioneer Production Planner 1.9.1 PEP/UI R1 loaded on dedicated server; client-only Slate input disabled"));
 		return;
 	}
 
@@ -138,7 +151,7 @@ void FSFPFactoryPlannerModule::StartupModule()
 	UE_LOG(
 		LogSFPFactoryPlanner,
 		Display,
-		TEXT("Pioneer Production Planner 1.5.2 loaded; hotkey: %s"),
+		TEXT("Pioneer Production Planner 1.9.1 PEP/UI R1 loaded; hotkey: %s"),
 		HotkeyName.IsEmpty() ? TEXT("disabled") : *HotkeyName);
 }
 
@@ -162,6 +175,8 @@ void FSFPFactoryPlannerModule::RegisterPlannerInputProcessor()
 
 void FSFPFactoryPlannerModule::ShutdownModule()
 {
+	FSFPBuildChecklist::Shutdown();
+	SFPBuildScan::Shutdown();
 	if (PostEngineInitHandle.IsValid())
 	{
 		FCoreDelegates::OnPostEngineInit.Remove(PostEngineInitHandle);

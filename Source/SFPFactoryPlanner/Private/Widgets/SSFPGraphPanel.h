@@ -5,20 +5,33 @@
 #include "Widgets/SLeafWidget.h"
 
 DECLARE_DELEGATE_TwoParams(FOnSFPNodeCompletionChanged, int32, bool);
+DECLARE_DELEGATE_TwoParams(FOnSFPByproductActivated, int32, FVector2D);
+DECLARE_DELEGATE_TwoParams(FOnSFPRecipeActivated, int32, FVector2D);
 
 /** Lightweight, zoomable production graph rendered entirely with Slate draw elements. */
 class SSFPGraphPanel : public SLeafWidget
 {
 public:
 	SLATE_BEGIN_ARGS(SSFPGraphPanel) {}
+        SLATE_ARGUMENT(FString, ViewUserKey)
 		SLATE_EVENT(FOnSFPNodeCompletionChanged, OnNodeCompletionChanged)
+        SLATE_EVENT(FOnSFPByproductActivated, OnByproductActivated)
+        SLATE_EVENT(FOnSFPRecipeActivated, OnRecipeActivated)
 	SLATE_END_ARGS()
 
 	void Construct(const FArguments& InArgs);
 	void SetPlan(TSharedPtr<const FSFPPlanResult> InPlan);
+    void SaveLocalView(int32 TabIndex);
+    int32 SavedTabIndex(int32 Fallback) const;
+    void ForgetLocalView();
 	void RefreshCompletionState();
+    void PreserveRecipeView(int32 NodeId);
+    void CancelRecipeView() { bPreserveRecipeView = false; }
 	void ResetView();
 	void FitGraph();
+    void ToggleSpaciousLayout();
+    bool IsSpaciousLayout() const { return bSpaciousLayout; }
+    void FocusLatestProcessingGroup();
 	void AutoArrange();
 
 	virtual FVector2D ComputeDesiredSize(float LayoutScaleMultiplier) const override;
@@ -55,8 +68,14 @@ private:
 		bool bFeedbackRoute = false;
 	};
 
+    void SaveViewport();
+    bool RestoreViewport();
+    FString ViewUserKey, ViewSection, LayoutKey;
+    bool bViewportReady = false;
 	void RebuildLayout();
+    bool bSpaciousLayout = true;
 	FLinearColor GetNodeColor(ESFPPlanNodeType Type) const;
+	FLinearColor GetNodeMaterialColor(const FSFPPlanNode& Node) const;
 	FLinearColor GetEdgeColor(const FSFPPlanEdge& Edge) const;
 	FVector2D TransformGraphPoint(const FVector2D& GraphPoint) const;
 
@@ -92,5 +111,16 @@ private:
 	int32 DraggedNodeId = INDEX_NONE;
 	bool bDraggingNode = false;
 	bool bPanning = false;
+    FOnSFPByproductActivated ByproductActivated;
+    FOnSFPRecipeActivated RecipeActivated;
+    bool bPreserveRecipeView = false;
+    FString RecipeViewItem;
+    FVector2D RecipeViewAnchor, RecipeViewPan;
+    float RecipeViewZoom = 1;
+    FVector2D NodePressPosition = FVector2D::ZeroVector;
+    bool bNodeMoved = false;
+    TMap<int32, int32> ProcessingGroups;
+    TMap<int32, FSlateRect> ProcessingBounds;
+    TMap<int32, FString> ProcessingNames;
 	FOnSFPNodeCompletionChanged NodeCompletionChanged;
 };

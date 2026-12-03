@@ -1,11 +1,23 @@
 #include "Widgets/SSFPPlannerWindow.h"
+#include "SFPProductionBoost.h"
+#include "SFPPlannerUIScale.h"
+#include "Widgets/Layout/SDPIScaler.h"
+#include "Widgets/Input/SComboButton.h"
+#include "Misc/ConfigCacheIni.h"
+#include "SFPPlannerStyle.h"
+#include "Widgets/Images/SImage.h"
+#include "Widgets/Layout/SWrapBox.h"
 
 #include "FGPlayerController.h"
+#include "GameFramework/PlayerState.h"
+#include "Engine/LocalPlayer.h"
+#include "Widgets/Layout/SWidgetSwitcher.h"
 #include "Resources/FGItemDescriptor.h"
 #include "HAL/PlatformTime.h"
 #include "SFPLocalization.h"
 #include "SFPNumberFormatting.h"
 #include "SFPPlannerHotkey.h"
+#include "SFPBuildChecklist.h"
 #include "SFPPlannerPersistence.h"
 #include "SFPPlannerRemoteCallObject.h"
 #include "SFPPlannerSolver.h"
@@ -32,18 +44,7 @@
 
 namespace SFPPlannerWindowPrivate
 {
-	namespace SFPTheme
-	{
-		const FLinearColor Background(0.018f, 0.026f, 0.032f, 0.99f);
-		const FLinearColor Header(0.035f, 0.047f, 0.055f, 1.0f);
-		const FLinearColor Panel(0.055f, 0.067f, 0.074f, 1.0f);
-		const FLinearColor PanelRaised(0.095f, 0.108f, 0.116f, 1.0f);
-		const FLinearColor Orange(0.96f, 0.43f, 0.055f, 1.0f);
-		const FLinearColor Yellow(1.0f, 0.72f, 0.12f, 1.0f);
-		const FLinearColor Cyan(0.18f, 0.68f, 0.70f, 1.0f);
-		const FLinearColor Text(0.88f, 0.91f, 0.92f, 1.0f);
-		const FLinearColor MutedText(0.62f, 0.68f, 0.70f, 1.0f);
-	}
+	namespace SFPTheme = SFPPlannerStyle;
 
 	constexpr int32 PlanningTabIndex = 0;
 	constexpr int32 PowerTabIndex = 1;
@@ -53,22 +54,8 @@ namespace SFPPlannerWindowPrivate
 
 	FString CurrentPlannerItemName(const FString& StoredName, const FString& ItemClassPath)
 	{
-		FString DisplayName = StoredName;
-		if (!ItemClassPath.IsEmpty() && !ItemClassPath.StartsWith(TEXT("SFP.")))
-		{
-			UClass* ItemClass = FSoftClassPath(ItemClassPath).ResolveClass();
-			if (IsValid(ItemClass) && ItemClass->IsChildOf(UFGItemDescriptor::StaticClass()))
-			{
-				const FString RuntimeName = UFGItemDescriptor::GetItemName(
-					TSubclassOf<UFGItemDescriptor>(ItemClass)).ToString();
-				if (!RuntimeName.IsEmpty())
-				{
-					DisplayName = RuntimeName;
-				}
-			}
-		}
-		return SFPLocalization::Translate(DisplayName);
-	}
+        return SFPLocalization::GameName(ItemClassPath, StoredName);
+    }
 
 	FString BuildNodeCompletionKey(const FSFPPlanNode& Node)
 	{
@@ -86,7 +73,8 @@ namespace SFPPlannerWindowPrivate
 
 	void CarryForwardNodeCompletion(const FSFPPlanResult* PreviousPlan, FSFPPlanResult& NewPlan)
 	{
-		for (FSFPPlanNode& Node : NewPlan.Nodes) Node.bCompleted = false;
+		for (FSFPPlanNode& Node : NewPlan.Nodes) { Node.bCompleted = false; Node.ObservedBuildCount = 0; Node.ManualBuildCorrection = 0; Node.bBuildProgressInitialized = false; Node.bIncludeExistingBuilds = false; }
+		NewPlan.BuildProjectId = FString(); NewPlan.bBuildProjectStarted = false;
 		if (PreviousPlan == nullptr || PreviousPlan->bPowerProductionPlan != NewPlan.bPowerProductionPlan)
 		{
 			return;
@@ -116,10 +104,19 @@ namespace SFPPlannerWindowPrivate
 				})) return;
 			}
 		}
+		NewPlan.BuildProjectId = PreviousPlan->BuildProjectId;
+		NewPlan.bBuildProjectStarted = PreviousPlan->bBuildProjectStarted;
+		NewPlan.bHasBuildArea = PreviousPlan->bHasBuildArea;
+		NewPlan.BuildAreaCenter = PreviousPlan->BuildAreaCenter;
+		NewPlan.BuildAreaRadiusMeters = PreviousPlan->BuildAreaRadiusMeters;
+		NewPlan.BuildListOpacity = PreviousPlan->BuildListOpacity;
+		NewPlan.bBuildListVisible = PreviousPlan->bBuildListVisible;
+		TMap<FString, TArray<FSFPPlanNode>> ProgressByKey;
 		TMap<FString, TArray<bool>> CompletionByKey;
 		for (const FSFPPlanNode& Node : PreviousPlan->Nodes)
 		{
 			CompletionByKey.FindOrAdd(BuildNodeCompletionKey(Node)).Add(Node.bCompleted);
+			ProgressByKey.FindOrAdd(BuildNodeCompletionKey(Node)).Add(Node);
 		}
 		TMap<FString, int32> NextIndexByKey;
 		for (FSFPPlanNode& Node : NewPlan.Nodes)
@@ -131,6 +128,11 @@ namespace SFPPlannerWindowPrivate
 				if (States->IsValidIndex(NextIndex))
 				{
 					Node.bCompleted = (*States)[NextIndex];
+					const auto& Previous = (*ProgressByKey.Find(Key))[NextIndex];
+					Node.ObservedBuildCount = Previous.ObservedBuildCount;
+					Node.ManualBuildCorrection = Previous.ManualBuildCorrection;
+					Node.bBuildProgressInitialized = Previous.bBuildProgressInitialized;
+					Node.bIncludeExistingBuilds = Previous.bIncludeExistingBuilds;
 				}
 			}
 			++NextIndex;
@@ -233,6 +235,9 @@ namespace SFPPlannerWindowPrivate
 		{
 			return BuildClockingBreakdown(Node.MachineCount);
 		}
+		if (Node.BalancedClockPercent > 0.0)
+			return FString::Printf(TEXT("%d × %s%%"), Node.BuiltMachineCount,
+				*FSFPNumberFormatting::Decimal(Node.BalancedClockPercent, 3));
 		const double FullClockPercent = Node.ConfiguredClockPercent > KINDA_SMALL_NUMBER
 			? Node.ConfiguredClockPercent
 			: 100.0;
@@ -331,6 +336,7 @@ using namespace SFPPlannerWindowPrivate;
 
 SSFPPlannerWindow::~SSFPPlannerWindow()
 {
+    if (GraphPanel.IsValid()) GraphPanel->SaveLocalView(ActiveTabIndex);
 	if (bCapturingPlannerHotkey)
 	{
 		SFPPlannerHotkey::SetCaptureInProgress(false);
@@ -342,6 +348,9 @@ void SSFPPlannerWindow::Construct(const FArguments& InArgs)
 	PlayerController = InArgs._PlayerController;
 	OnClose = InArgs._OnClose;
 	Solver = InArgs._Solver;
+    if (GConfig) GConfig->GetInt(TEXT("SFPFactoryPlanner.UI"), TEXT("ScalePercent"), PlannerUIScalePercent, GGameUserSettingsIni);
+    PlannerUIScalePercent = SFPPlannerUIScale::SanitizePreference(PlannerUIScalePercent);
+
 
 	if (!PlayerController.IsValid() || !Solver.IsValid())
 	{
@@ -360,174 +369,109 @@ void SSFPPlannerWindow::Construct(const FArguments& InArgs)
 	RefreshTransportChoices();
 	RefreshPowerChoices();
 
-	ChildSlot
-	[
-		SNew(SBorder)
-		.BorderImage(FCoreStyle::Get().GetBrush(TEXT("WhiteBrush")))
-		.BorderBackgroundColor(SFPTheme::Background)
-		.Padding(0.0f)
-		[
-			SNew(SVerticalBox)
-			+ SVerticalBox::Slot()
-			.AutoHeight()
-			[
-				SNew(SBorder)
-				.BorderImage(FCoreStyle::Get().GetBrush(TEXT("WhiteBrush")))
-				.BorderBackgroundColor(SFPTheme::Header)
-				.Padding(FMargin(18.0f, 11.0f))
-				[
-					SNew(SHorizontalBox)
-					+ SHorizontalBox::Slot()
-					.FillWidth(1.0f)
-					.VAlign(VAlign_Center)
-					[
-						SNew(SVerticalBox)
-						+ SVerticalBox::Slot()
-						.AutoHeight()
-						[
-							SNew(STextBlock)
-							.Text(SFPLocalization::Text(TEXT("PIONEER PRODUCTION PLANNER")))
-							.Font(FCoreStyle::GetDefaultFontStyle(TEXT("Bold"), 24))
-							.ColorAndOpacity(SFPTheme::Yellow)
-						]
-						+ SVerticalBox::Slot()
-						.AutoHeight()
-						[
-							SNew(STextBlock)
-							.Text(SFPLocalization::Text(TEXT("PRODUCTION CONTROL  /  RUNTIME DATA")))
-							.Font(FCoreStyle::GetDefaultFontStyle(TEXT("Regular"), 9))
-							.ColorAndOpacity(SFPTheme::Cyan)
-						]
-					]
-					+ SHorizontalBox::Slot()
-					.AutoWidth()
-					.VAlign(VAlign_Center)
-					.Padding(10.0f, 0.0f, 0.0f, 0.0f)
-					[
-						SNew(SHorizontalBox)
-						+ SHorizontalBox::Slot()
-						.AutoWidth()
-						.VAlign(VAlign_Center)
-						.Padding(0.0f, 0.0f, 6.0f, 0.0f)
-						[
-							SNew(STextBlock)
-							.Text(SFPLocalization::Text(TEXT("HOTKEY")))
-							.Font(FCoreStyle::GetDefaultFontStyle(TEXT("Bold"), 9))
-							.ColorAndOpacity(SFPTheme::MutedText)
-						]
-						+ SHorizontalBox::Slot()
-						.AutoWidth()
-						[
-							SNew(SButton)
-							.ContentPadding(FMargin(12.0f, 6.0f))
-							.ButtonColorAndOpacity(SFPTheme::PanelRaised)
-							.ToolTipText(SFPLocalization::Text(TEXT("Klicken und anschließend die neue Tastenkombination drücken")))
-							.OnClicked(this, &SSFPPlannerWindow::HandleBeginHotkeyCapture)
-							[
-								SNew(STextBlock)
-								.Text(this, &SSFPPlannerWindow::GetHotkeyButtonText)
-								.Font(FCoreStyle::GetDefaultFontStyle(TEXT("Bold"), 9))
-								.ColorAndOpacity(SFPTheme::Text)
-							]
-						]
-						+ SHorizontalBox::Slot()
-						.AutoWidth()
-						.Padding(5.0f, 0.0f, 0.0f, 0.0f)
-						[
-							SNew(SButton)
-							.ContentPadding(FMargin(9.0f, 6.0f))
-							.ButtonColorAndOpacity(SFPTheme::PanelRaised)
-							.ToolTipText(SFPLocalization::Text(TEXT("Tastenkürzel deaktivieren; Terminal und Chatbefehl bleiben verfügbar")))
-							.OnClicked(this, &SSFPPlannerWindow::HandleDisableHotkey)
-							[
-								SNew(STextBlock)
-								.Text(SFPLocalization::Text(TEXT("AUS")))
-								.Font(FCoreStyle::GetDefaultFontStyle(TEXT("Bold"), 9))
-								.ColorAndOpacity(SFPTheme::MutedText)
-							]
-						]
-					]
-					+ SHorizontalBox::Slot()
-					.AutoWidth()
-					.VAlign(VAlign_Center)
-					.Padding(10.0f, 0.0f, 0.0f, 0.0f)
-					[
-						SNew(SButton)
-						.ContentPadding(FMargin(18.0f, 7.0f))
-						.ButtonColorAndOpacity(SFPTheme::Orange)
-						.OnClicked(this, &SSFPPlannerWindow::HandleClose)
-						[
-							SNew(STextBlock)
-							.Text(SFPLocalization::Text(TEXT("SCHLIESSEN  [ESC]")))
-							.Font(FCoreStyle::GetDefaultFontStyle(TEXT("Bold"), 10))
-							.ColorAndOpacity(FLinearColor::White)
-						]
-					]
-				]
-			]
-			+ SVerticalBox::Slot()
-			.AutoHeight()
-			.Padding(FMargin(12.0f, 10.0f, 12.0f, 0.0f))
-			[
-				BuildPlanManagementBar()
-			]
-			+ SVerticalBox::Slot()
-			.AutoHeight()
-			.Padding(FMargin(12.0f, 9.0f, 12.0f, 0.0f))
-			[
-				BuildTabBar()
-			]
-			+ SVerticalBox::Slot()
-			.FillHeight(1.0f)
-			.Padding(FMargin(12.0f, 8.0f, 12.0f, 12.0f))
-			[
-				SAssignNew(TabSwitcher, SWidgetSwitcher)
-				.WidgetIndex(ActiveTabIndex)
-				+ SWidgetSwitcher::Slot()
-				[
-					BuildPlanningTab()
-				]
-				+ SWidgetSwitcher::Slot()
-				[
-					BuildPowerTab()
-				]
-				+ SWidgetSwitcher::Slot()
-				[
-					BuildMachinesTab()
-				]
-				+ SWidgetSwitcher::Slot()
-				[
-					BuildResourcesTab()
-				]
-				+ SWidgetSwitcher::Slot()
-				[
-					BuildGraphTab()
-				]
-			]
-		]
-	];
+    ChildSlot
+    [ SNew(SDPIScaler).DPIScale(this, &SSFPPlannerWindow::GetPlannerUIScale)
+    [ SNew(SBorder).BorderImage(FCoreStyle::Get().GetBrush(TEXT("WhiteBrush")))
+      .BorderBackgroundColor(SFPTheme::Background).Padding(12)
+      [ SNew(SVerticalBox)
+        + SVerticalBox::Slot().AutoHeight().Padding(0,0,0,12)
+        [ SNew(SBorder).BorderImage(SFPPlannerStyle::Card()).BorderBackgroundColor(SFPTheme::Header).Padding(16,10)
+          [ SNew(SHorizontalBox)
+            + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0,0,14,0)
+            [ SNew(SBox).WidthOverride(54).HeightOverride(54)[ SNew(SImage).Image(SFPPlannerStyle::Logo()) ] ]
+            + SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)
+            [ SNew(SVerticalBox)
+              + SVerticalBox::Slot().AutoHeight()
+              [ SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).Text(SFPLocalization::Text(TEXT("PIONEER PRODUCTION PLANNER")))
+                .Font(FCoreStyle::GetDefaultFontStyle(TEXT("Bold"),19)) ]
+              + SVerticalBox::Slot().AutoHeight().Padding(0,4,0,0)
+              [ SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).ColorAndOpacity(SFPTheme::MutedText)
+                .Text(SFPLocalization::Text(SFPLocalization::Select(TEXT("Deine Fabrik. Ein klarer Plan."),TEXT("Your factory. A clear plan.")))) ]
+            ]
+            + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(8,0)
+            [ SAssignNew(PlannerUIScaleMenu, SComboButton)
+              .ButtonContent()[ SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
+                .Text(this, &SSFPPlannerWindow::GetPlannerUIScaleText) ]
+              .MenuContent()[ BuildPlannerUIScaleMenu() ] ]
+            + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(8,0)
+            [ SNew(SButton).ButtonStyle(&SFPPlannerStyle::Button()).Text(this,&SSFPPlannerWindow::GetHotkeyButtonText)
+              .ToolTipText(SFPLocalization::Text(TEXT("Klicken und anschließend die neue Tastenkombination drücken")))
+              .OnClicked(this,&SSFPPlannerWindow::HandleBeginHotkeyCapture) ]
+            + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0,0,8,0)
+            [ SNew(SButton).ButtonStyle(&SFPPlannerStyle::Button()).Text(SFPLocalization::Text(TEXT("AUS")))
+              .ToolTipText(SFPLocalization::Text(TEXT("Tastenkürzel deaktivieren; Terminal und Chatbefehl bleiben verfügbar")))
+              .OnClicked(this,&SSFPPlannerWindow::HandleDisableHotkey) ]
+            + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+            [ SNew(SButton).ButtonStyle(&SFPPlannerStyle::Button()).Text(SFPLocalization::Text(TEXT("SCHLIESSEN  [ESC]")))
+              .OnClicked(this,&SSFPPlannerWindow::HandleClose) ]
+          ] ]
+        + SVerticalBox::Slot().FillHeight(1)
+        [ SNew(SHorizontalBox)
+          + SHorizontalBox::Slot().AutoWidth().Padding(0,0,12,0)
+          [ SNew(SBox).WidthOverride(248)
+            [ SNew(SBorder).BorderImage(SFPPlannerStyle::Card()).BorderBackgroundColor(SFPTheme::Header).Padding(10)
+              [ SNew(SVerticalBox)
+                + SVerticalBox::Slot().AutoHeight().Padding(10,8,10,16)
+                [ SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).ColorAndOpacity(SFPTheme::MutedText)
+                  .Text(SFPLocalization::Text(SFPLocalization::Select(TEXT("ARBEITSBEREICHE"),TEXT("WORKSPACE")))) ]
+                + SVerticalBox::Slot().FillHeight(1)
+                [ SNew(SScrollBox).ScrollBarStyle(&SFPPlannerStyle::ScrollBar()) + SScrollBox::Slot()[ BuildTabBar() ] ]
+                + SVerticalBox::Slot().AutoHeight().Padding(10,12)
+                [ SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).ColorAndOpacity(SFPTheme::Cyan).AutoWrapText(true)
+                  .Text_Lambda([this]() { return SFPLocalization::Text(CurrentPlan.IsValid()
+                    ? FString::Printf(TEXT("%d %s  •  %s MW"), CurrentPlan->Nodes.Num(),
+                        *SFPLocalization::Select(TEXT("Knoten"),TEXT("nodes")),
+                        *FSFPNumberFormatting::Decimal(CurrentPlan->TotalBasePowerMW,1))
+                    : SFPLocalization::Select(TEXT("Bereit für dein Projekt"),TEXT("Ready for your project"))); }) ]
+              ] ] ]
+          + SHorizontalBox::Slot().FillWidth(1)
+          [ SNew(SVerticalBox)
+            + SVerticalBox::Slot().AutoHeight().Padding(0,0,0,12)[ BuildPlanManagementBar() ]
+            + SVerticalBox::Slot().FillHeight(1)
+            [ SAssignNew(TabSwitcher, SWidgetSwitcher)
+                .IsEnabled_Lambda([this](){return !bSharedPlanRequestPending;}).WidgetIndex(ActiveTabIndex)
+              + SWidgetSwitcher::Slot()[ BuildPlanningTab() ]
+              + SWidgetSwitcher::Slot()[ BuildPowerTab() ]
+              + SWidgetSwitcher::Slot()[ BuildMachinesTab() ]
+              + SWidgetSwitcher::Slot()[ BuildResourcesTab() ]
+              + SWidgetSwitcher::Slot()[ BuildGraphTab() ]
+              + SWidgetSwitcher::Slot()[ FSFPBuildChecklist::Controls(PlayerController.Get()) ]
+              + SWidgetSwitcher::Slot()[ BuildByproductsTab() ]
+            ]
+          ]
+        ]
+        + SVerticalBox::Slot().AutoHeight().Padding(6,10,6,0)
+        [ SNew(SBox).MaxDesiredHeight(42)
+          [ SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).Text(this,&SSFPPlannerWindow::GetStatusText)
+            .ToolTipText(this,&SSFPPlannerWindow::GetStatusText).AutoWrapText(true)
+            .Font(FCoreStyle::GetDefaultFontStyle(TEXT("Regular"),10)).ColorAndOpacity(SFPTheme::MutedText) ] ]
+      ] ] ];
 
 	RefreshNamedPlans();
 
+	if (GraphPanel.IsValid()) GraphPanel->SetPlan(nullptr);
 	RestoreLastPlan();
+    RestoreViewTab();
 }
 
 TSharedRef<SWidget> SSFPPlannerWindow::BuildPlanManagementBar()
 {
 	return SNew(SBorder)
-		.BorderImage(FCoreStyle::Get().GetBrush(TEXT("WhiteBrush")))
+		.BorderImage(SFPPlannerStyle::Card())
 		.BorderBackgroundColor(SFPTheme::Panel)
 		.Padding(FMargin(10.0f, 8.0f))
 		[
-			SNew(SHorizontalBox)
+			SNew(SVerticalBox)
+            + SVerticalBox::Slot().AutoHeight()
+            [ SNew(SHorizontalBox)
 			+ SHorizontalBox::Slot()
 			.AutoWidth()
 			.VAlign(VAlign_Center)
 			.Padding(0.0f, 0.0f, 8.0f, 0.0f)
 			[
-				SNew(STextBlock)
+				SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 				.Text(SFPLocalization::Text(TEXT("PLAN")))
-				.Font(FCoreStyle::GetDefaultFontStyle(TEXT("Bold"), 9))
+				.Font(FCoreStyle::GetDefaultFontStyle(TEXT("Bold"), 10))
 				.ColorAndOpacity(SFPTheme::Orange)
 			]
 			+ SHorizontalBox::Slot()
@@ -535,7 +479,8 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPlanManagementBar()
 			.VAlign(VAlign_Center)
 			.Padding(0.0f, 0.0f, 8.0f, 0.0f)
 			[
-				SNew(SButton)
+				SNew(SButton).ButtonStyle(&SFPPlannerStyle::Button())
+					.IsEnabled_Lambda([this](){return !bSharedPlanRequestPending;})
 					.Text(this, &SSFPPlannerWindow::GetPlanScopeText)
 					.ToolTipText(SFPLocalization::Text(TEXT("Zwischen persönlichen Client-Plänen und gemeinsamen Multiplayer-Plänen wechseln")))
 					.OnClicked(this, &SSFPPlannerWindow::HandleTogglePlanScope)
@@ -544,7 +489,8 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPlanManagementBar()
 			.FillWidth(0.30f)
 			.Padding(0.0f, 0.0f, 8.0f, 0.0f)
 			[
-				SAssignNew(PlanNameInput, SEditableTextBox)
+				SAssignNew(PlanNameInput, SEditableTextBox).Style(&SFPPlannerStyle::Input())
+                .IsEnabled_Lambda([this](){return !bSharedPlanRequestPending;})
 				.HintText(SFPLocalization::Text(TEXT("z. B. Stahlwerk 120/min")))
 				.OnTextChanged(this, &SSFPPlannerWindow::HandlePlanNameChanged)
 			]
@@ -552,8 +498,11 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPlanManagementBar()
 			.AutoWidth()
 			.Padding(0.0f, 0.0f, 14.0f, 0.0f)
 			[
-				SNew(SButton)
-				.Text(SFPLocalization::Text(TEXT("SPEICHERN")))
+				SNew(SButton).ButtonStyle(&SFPPlannerStyle::Button())
+				.IsEnabled_Lambda([this](){return !bSharedPlanRequestPending;})
+				.Text_Lambda([this](){return SFPLocalization::Text(HasPendingCalculation()
+					? SFPLocalization::Select(TEXT("BERECHNEN & SPEICHERN"),TEXT("RECALCULATE & SAVE"))
+					: SFPLocalization::Select(TEXT("SPEICHERN"),TEXT("SAVE")));})
 				.ToolTipText(SFPLocalization::Text(TEXT("Aktuellen Produktionsplan unter dem eingegebenen Namen speichern")))
 				.OnClicked(this, &SSFPPlannerWindow::HandleSavePlan)
 			]
@@ -561,12 +510,13 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPlanManagementBar()
 			.FillWidth(0.70f)
 			.Padding(0.0f, 0.0f, 8.0f, 0.0f)
 			[
-				SAssignNew(SavedPlanCombo, SComboBox<TSharedPtr<FSFPSavedPlanInfo>>)
+				SAssignNew(SavedPlanCombo, SComboBox<TSharedPtr<FSFPSavedPlanInfo>>).ComboBoxStyle(&SFPPlannerStyle::Combo())
+                .IsEnabled_Lambda([this](){return !bSharedPlanRequestPending;})
 				.OptionsSource(&SavedPlans)
 				.OnGenerateWidget(this, &SSFPPlannerWindow::HandleGenerateSavedPlanWidget)
 				.OnSelectionChanged(this, &SSFPPlannerWindow::HandleSavedPlanSelected)
 				[
-					SNew(STextBlock)
+					SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 					.Text(this, &SSFPPlannerWindow::GetSelectedSavedPlanText)
 				]
 			]
@@ -574,87 +524,158 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPlanManagementBar()
 			.AutoWidth()
 			.Padding(0.0f, 0.0f, 6.0f, 0.0f)
 			[
-				SNew(SButton)
+				SNew(SButton).ButtonStyle(&SFPPlannerStyle::Button())
+				.IsEnabled_Lambda([this](){return !bSharedPlanRequestPending;})
 				.Text(SFPLocalization::Text(TEXT("LADEN")))
 				.OnClicked(this, &SSFPPlannerWindow::HandleLoadSavedPlan)
 			]
 			+ SHorizontalBox::Slot()
 			.AutoWidth()
 			[
-				SNew(SButton)
-				.Text(SFPLocalization::Text(TEXT("LÖSCHEN")))
+				SNew(SButton).ButtonStyle(&SFPPlannerStyle::Button())
+				.IsEnabled_Lambda([this](){return !bSharedPlanRequestPending;})
+				.Text_Lambda([this](){return SFPLocalization::Text(SFPLocalization::Select(
+                    PendingDeleteFile.IsEmpty()?TEXT("LÖSCHEN"):TEXT("BESTÄTIGEN"),
+                    PendingDeleteFile.IsEmpty()?TEXT("DELETE"):TEXT("CONFIRM")));})
 				.OnClicked(this, &SSFPPlannerWindow::HandleDeleteSavedPlan)
 			]
+            + SHorizontalBox::Slot().AutoWidth().Padding(4,0)
+            [ SNew(SButton).ButtonStyle(&SFPPlannerStyle::Button())
+              .Visibility_Lambda([this](){return PendingDeleteFile.IsEmpty()?EVisibility::Collapsed:EVisibility::Visible;})
+              .Text(SFPLocalization::Text(SFPLocalization::Select(TEXT("ABBRECHEN"),TEXT("CANCEL"))))
+              .OnClicked_Lambda([this](){PendingDeleteFile.Reset();StatusText.Empty();return FReply::Handled();}) ]
+            ]
+            + SVerticalBox::Slot().AutoHeight().Padding(0,10,0,0)
+            [ SNew(SHorizontalBox)
+            + SHorizontalBox::Slot().AutoWidth().Padding(8,0,0,0)
+            [ SNew(SButton).ButtonStyle(&SFPPlannerStyle::Button()).IsEnabled_Lambda([this](){ return !bSharedPlanRequestPending && !bConfirmNewProject; })
+              .Text(SFPLocalization::Text(SFPLocalization::Select(TEXT("NEUES PROJEKT"),TEXT("NEW PROJECT"))))
+              .ToolTipText(SFPLocalization::Text(SFPLocalization::Select(
+                  TEXT("Aktuelles Projekt, Eingaben, Graph und Bauliste leeren. Benannte und Multiplayer-Pläne bleiben gespeichert."),
+                  TEXT("Clear the current project, inputs, graph and checklist. Named and multiplayer plans remain saved."))))
+              .OnClicked(this,&SSFPPlannerWindow::HandleNewProject) ]
+            + SHorizontalBox::Slot().AutoWidth().Padding(4,0,0,0)
+            [ SNew(SButton).ButtonStyle(&SFPPlannerStyle::Button()).Visibility_Lambda([this](){return bConfirmNewProject ? EVisibility::Visible : EVisibility::Collapsed;})
+              .IsEnabled_Lambda([this](){return !bSharedPlanRequestPending;})
+              .Text(SFPLocalization::Text(SFPLocalization::Select(TEXT("ALLES ZURÜCKSETZEN"),TEXT("RESET EVERYTHING"))))
+              .OnClicked(this,&SSFPPlannerWindow::HandleNewProject) ]
+            + SHorizontalBox::Slot().AutoWidth().Padding(4,0,0,0)
+            [ SNew(SButton).ButtonStyle(&SFPPlannerStyle::Button()).Visibility_Lambda([this](){return bConfirmNewProject ? EVisibility::Visible : EVisibility::Collapsed;})
+              .Text(SFPLocalization::Text(SFPLocalization::Select(TEXT("Abbrechen"),TEXT("Cancel"))))
+              .OnClicked_Lambda([this](){bConfirmNewProject=false; StatusText.Empty(); return FReply::Handled();}) ]
+
+            ]
 		];
 }
 
-TSharedRef<SWidget> SSFPPlannerWindow::BuildTabButton(
-	const int32 TabIndex,
-	const FString& Label,
-	const FString& Hint)
+float SSFPPlannerWindow::GetPlannerUIScale() const
 {
-	return SNew(SBox)
-		.MinDesiredHeight(40.0f)
-		[
-			SNew(SButton)
-			.ContentPadding(FMargin(18.0f, 8.0f))
-			.ButtonColorAndOpacity_Lambda([this, TabIndex]() -> FSlateColor
-			{
-				return ActiveTabIndex == TabIndex
-					? FSlateColor(SFPTheme::Orange)
-					: FSlateColor(SFPTheme::PanelRaised);
-			})
-			.ToolTipText(SFPLocalization::Text(Hint))
-			.OnClicked_Lambda([this, TabIndex]()
-			{
-				return HandleSelectTab(TabIndex);
-			})
-			[
-				SNew(STextBlock)
-				.Text(SFPLocalization::Text(Label))
-				.Font(FCoreStyle::GetDefaultFontStyle(TEXT("Bold"), 11))
-				.ColorAndOpacity_Lambda([this, TabIndex]() -> FSlateColor
-				{
-					return ActiveTabIndex == TabIndex
-						? FSlateColor(FLinearColor::White)
-						: FSlateColor(SFPTheme::Text);
-				})
-			]
-		];
+    FVector2D Size = GetCachedGeometry().GetLocalSize();
+    if ((Size.X <= 0 || Size.Y <= 0) && PlayerController.IsValid())
+    {
+        int32 Width = 0, Height = 0;
+        PlayerController->GetViewportSize(Width, Height);
+        const float AppScale = FMath::Max(0.1f, FSlateApplication::Get().GetApplicationScale());
+        Size = FVector2D(Width / AppScale, Height / AppScale);
+    }
+    return static_cast<float>(SFPPlannerUIScale::Resolve(Size.X, Size.Y, PlannerUIScalePercent));
+}
+
+FText SSFPPlannerWindow::GetPlannerUIScaleText() const
+{
+    const int32 Actual = FMath::RoundToInt(GetPlannerUIScale() * 100.0f);
+    if (PlannerUIScalePercent == 0)
+        return FText::FromString(FString::Printf(TEXT("UI: %s (%d%%)"),
+            *SFPLocalization::Select(TEXT("AUTOMATIK"), TEXT("AUTO")), Actual));
+    return FText::FromString(FString::Printf(TEXT("UI: %d%%"), Actual));
+}
+
+TSharedRef<SWidget> SSFPPlannerWindow::BuildPlannerUIScaleMenu()
+{
+    TSharedRef<SVerticalBox> Menu = SNew(SVerticalBox);
+    for (const int32 Percent : {0, 100, 125, 150, 175, 200})
+    {
+        const FText Label = Percent == 0
+            ? SFPLocalization::Text(TEXT("AUTOMATIK"))
+            : FText::FromString(FString::Printf(TEXT("%d%%"), Percent));
+        Menu->AddSlot().AutoHeight().Padding(2)
+        [ SNew(SButton).ButtonStyle(&SFPPlannerStyle::Button()).Text(Label)
+          .OnClicked_Lambda([this, Percent]()
+          {
+              PlannerUIScalePercent = Percent;
+              if (GConfig)
+              {
+                  GConfig->SetInt(TEXT("SFPFactoryPlanner.UI"), TEXT("ScalePercent"), Percent, GGameUserSettingsIni);
+                  GConfig->Flush(false, GGameUserSettingsIni);
+              }
+              if (PlannerUIScaleMenu.IsValid()) PlannerUIScaleMenu->SetIsOpen(false);
+              return FReply::Handled();
+          }) ];
+    }
+    return Menu;
+}
+
+TSharedRef<SWidget> SSFPPlannerWindow::BuildTabButton(
+    const int32 TabIndex, const FString& Label, const FString& Hint)
+{
+    return SNew(SButton).ButtonStyle(&SFPPlannerStyle::Button()).ContentPadding(0)
+        .ToolTipText(SFPLocalization::Text(Hint))
+        .OnClicked_Lambda([this,TabIndex]() { return HandleSelectTab(TabIndex); })
+        [ SNew(SHorizontalBox)
+          + SHorizontalBox::Slot().AutoWidth()
+          [ SNew(SBox).WidthOverride(3)
+            [ SNew(SBorder).Padding(0).BorderImage(FCoreStyle::Get().GetBrush(TEXT("WhiteBrush")))
+              .BorderBackgroundColor_Lambda([this,TabIndex]() { return ActiveTabIndex==TabIndex ? SFPTheme::Cyan : FLinearColor::Transparent; }) ] ]
+          + SHorizontalBox::Slot().FillWidth(1).Padding(12,12)
+          [ SNew(SVerticalBox)
+            + SVerticalBox::Slot().AutoHeight()
+            [ SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
+              .Text(SFPLocalization::Text(Label)).AutoWrapText(true)
+              .Font(FCoreStyle::GetDefaultFontStyle(TEXT("Bold"),14))
+              .ColorAndOpacity_Lambda([this,TabIndex]() { return ActiveTabIndex==TabIndex ? SFPTheme::Cyan : SFPTheme::Text; }) ]
+            + SVerticalBox::Slot().AutoHeight().Padding(0,4,0,0)
+            [ SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).Text(SFPLocalization::Text(Hint)).AutoWrapText(true)
+              .Font(FCoreStyle::GetDefaultFontStyle(TEXT("Regular"),11)).ColorAndOpacity(SFPTheme::MutedText) ]
+          ] ];
 }
 
 TSharedRef<SWidget> SSFPPlannerWindow::BuildTabBar()
 {
-	return SNew(SHorizontalBox)
-		+ SHorizontalBox::Slot()
-		.FillWidth(1.0f)
-		.Padding(0.0f, 0.0f, 5.0f, 0.0f)
+	return SNew(SVerticalBox)
+		+ SVerticalBox::Slot()
+		.AutoHeight()
+		.Padding(0,0,0,8)
 		[
 			BuildTabButton(PlanningTabIndex, TEXT("1  PLANUNG"), TEXT("Zielprodukt, Menge und alternative Rezepte"))
 		]
-		+ SHorizontalBox::Slot()
-		.FillWidth(1.0f)
-		.Padding(0.0f, 0.0f, 5.0f, 0.0f)
+		+ SVerticalBox::Slot()
+		.AutoHeight()
+		.Padding(0,0,0,8)
 		[
 			BuildTabButton(PowerTabIndex, TEXT("2  STROMVERSORGUNG"), TEXT("Nettoleistung, Erzeuger, Betriebsart und Reserve"))
 		]
-		+ SHorizontalBox::Slot()
-		.FillWidth(1.0f)
-		.Padding(0.0f, 0.0f, 5.0f, 0.0f)
+		+ SVerticalBox::Slot()
+		.AutoHeight()
+		.Padding(0,0,0,8)
 		[
 			BuildTabButton(MachinesTabIndex, TEXT("3  MASCHINEN"), TEXT("Benötigte Maschinen, Anzahl und Leistung"))
 		]
-		+ SHorizontalBox::Slot()
-		.FillWidth(1.0f)
-		.Padding(0.0f, 0.0f, 5.0f, 0.0f)
+		+ SVerticalBox::Slot()
+		.AutoHeight()
+		.Padding(0,0,0,8)
 		[
 			BuildTabButton(ResourcesTabIndex, TEXT("4  RESSOURCEN & KOSTEN"), TEXT("Rohstofflimits, Transport und Baumaterial"))
 		]
-		+ SHorizontalBox::Slot()
-		.FillWidth(1.0f)
+		+ SVerticalBox::Slot()
+		.AutoHeight()
 		[
 			BuildTabButton(GraphTabIndex, TEXT("5  PRODUKTIONSGRAPH"), TEXT("Vollflächiger zoombarer Produktionsgraph"))
-		];
+		]
+		+ SVerticalBox::Slot().AutoHeight().Padding(0,8,0,0)
+		[ BuildTabButton(5, SFPLocalization::Select(TEXT("6  BAULISTE"), TEXT("6  BUILD LIST")), SFPLocalization::Select(TEXT("Automatik, Teilfortschritt und HUD"), TEXT("Automatic detection, partial progress and HUD"))) ]
+        + SVerticalBox::Slot().AutoHeight().Padding(0,8,0,0)
+        [ BuildTabButton(6, SFPLocalization::Select(TEXT("7  NEBENPRODUKTE"), TEXT("7  BY-PRODUCTS")),
+            SFPLocalization::Select(TEXT("Nebenprodukte verwerten"), TEXT("Use by-products"))) ];
 }
 
 TSharedRef<SWidget> SSFPPlannerWindow::BuildPlanningTab()
@@ -665,7 +686,7 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPlanningTab()
 		.Value(0.30f)
 		[
 			SNew(SBorder)
-			.BorderImage(FCoreStyle::Get().GetBrush(TEXT("WhiteBrush")))
+			.BorderImage(SFPPlannerStyle::Card())
 			.BorderBackgroundColor(SFPTheme::Panel)
 			.Padding(12.0f)
 			[
@@ -674,7 +695,7 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPlanningTab()
 				.AutoHeight()
 				.Padding(0.0f, 0.0f, 0.0f, 9.0f)
 				[
-					SNew(STextBlock)
+					SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 					.Text(SFPLocalization::Text(TEXT("ENDPRODUKTE DER PRODUKTIONSSTÄTTE")))
 					.Font(FCoreStyle::GetDefaultFontStyle(TEXT("Bold"), 13))
 					.ColorAndOpacity(SFPTheme::Yellow)
@@ -685,7 +706,7 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPlanningTab()
 				.AutoHeight()
 				.Padding(0.0f, 0.0f, 0.0f, 7.0f)
 				[
-					SNew(SSearchBox)
+					SAssignNew(ProductSearchBox, SSearchBox).Style(&SFPPlannerStyle::Search())
 					.HintText(SFPLocalization::Text(TEXT("Produkt oder Mod suchen ...")))
 					.OnTextChanged(this, &SSFPPlannerWindow::HandleSearchChanged)
 				]
@@ -693,11 +714,11 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPlanningTab()
 				.AutoHeight()
 				.Padding(0.0f, 0.0f, 0.0f, 7.0f)
 				[
-					SNew(SCheckBox)
+					SNew(SCheckBox).Style(&SFPPlannerStyle::Check())
 					.IsChecked(this, &SSFPPlannerWindow::GetOnlyAvailableState)
 					.OnCheckStateChanged(this, &SSFPPlannerWindow::HandleOnlyAvailableChanged)
 					[
-						SNew(STextBlock)
+						SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 						.Text(SFPLocalization::Text(TEXT("Nur freigeschaltete Rezepte und Transportstufen")))
 						.ColorAndOpacity(SFPTheme::Text)
 					]
@@ -721,15 +742,15 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPlanningTab()
 					+ SHorizontalBox::Slot()
 					.FillWidth(1.0f)
 					[
-						SNew(SButton)
-						.Text_Lambda([this]() { return SelectedProduct.IsValid() ? FText::FromString(SelectedProduct->DisplayName) : SFPLocalization::Text(TEXT("Produkt auswählen")); })
+						SNew(SButton).ButtonStyle(&SFPPlannerStyle::Button())
+						.Text_Lambda([this]() { return SelectedProduct.IsValid() ? FText::FromString(SFPLocalization::GameName(SelectedProduct->ClassPath, SelectedProduct->DisplayName)) : SFPLocalization::Text(TEXT("Produkt auswählen")); })
 						.OnClicked_Lambda([this]() { bShowProductSearch = !bShowProductSearch; return FReply::Handled(); })
 					]
 					+ SHorizontalBox::Slot()
 					.AutoWidth()
 					.Padding(6.0f, 0.0f, 0.0f, 0.0f)
 					[
-						SNew(SButton)
+						SNew(SButton).ButtonStyle(&SFPPlannerStyle::Button())
 						.Text(SFPLocalization::Text(TEXT("AUSWAHL LEEREN")))
 						.ToolTipText(SFPLocalization::Text(TEXT("Produktmarkierung aufheben, ohne ein Endprodukt hinzuzufügen")))
 						.IsEnabled_Lambda([this]() { return SelectedProduct.IsValid(); })
@@ -749,7 +770,7 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPlanningTab()
 				.AutoHeight()
 				.Padding(0.0f, 9.0f, 0.0f, 3.0f)
 				[
-					SNew(STextBlock)
+					SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 					.Text(SFPLocalization::Text(TEXT("Menge des markierten Produkts pro Minute")))
 					.ColorAndOpacity(SFPTheme::MutedText)
 				]
@@ -761,7 +782,7 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPlanningTab()
 					.FillWidth(1.0f)
 					.Padding(0.0f, 0.0f, 7.0f, 0.0f)
 					[
-						SNew(SNumericEntryBox<double>)
+						SNew(SNumericEntryBox<double>).EditableTextBoxStyle(&SFPPlannerStyle::Input())
 						.AllowSpin(true)
 						.MinValue(0.001)
 						.MaxValue(1000000.0)
@@ -773,8 +794,8 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPlanningTab()
 					+ SHorizontalBox::Slot()
 					.AutoWidth()
 					[
-						SNew(SButton)
-						.ButtonColorAndOpacity(SFPTheme::Cyan)
+						SNew(SButton).ButtonStyle(&SFPPlannerStyle::Button())
+						.ButtonStyle(&SFPPlannerStyle::PrimaryButton())
 						.Text(SFPLocalization::Text(TEXT("+ ZIEL HINZUFÜGEN")))
 						.ToolTipText(SFPLocalization::Text(TEXT("Markiertes Produkt mit dieser Rate zur gemeinsamen Produktionsstätte hinzufügen")))
 						.OnClicked(this, &SSFPPlannerWindow::HandleAddTarget)
@@ -784,7 +805,7 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPlanningTab()
 				.AutoHeight()
 				.Padding(0.0f, 9.0f, 0.0f, 4.0f)
 				[
-					SNew(STextBlock)
+					SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 						.Text(SFPLocalization::Text(TEXT("GEWÄHLTE ENDPRODUKTE")))
 						.Font(FCoreStyle::GetDefaultFontStyle(TEXT("Bold"), 10))
 						.ColorAndOpacity(SFPTheme::Orange)
@@ -799,13 +820,13 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPlanningTab()
 				]
                 + SVerticalBox::Slot().AutoHeight().Padding(0, 4)
                 [ SNew(SExpandableArea).InitiallyCollapsed(true)
-                  .HeaderContent()[SNew(STextBlock).Text(SFPLocalization::Text(TEXT("Weitere Einstellungen")))]
+                  .HeaderContent()[SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).Text(SFPLocalization::Text(TEXT("Weitere Einstellungen")))]
                   .BodyContent()[SNew(SVerticalBox)
 				+ SVerticalBox::Slot()
 				.AutoHeight()
 				.Padding(0.0f, 0.0f, 0.0f, 4.0f)
 				[
-					SNew(STextBlock)
+					SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 					.Text(SFPLocalization::Text(TEXT("TRANSPORTSTUFEN")))
 					.Font(FCoreStyle::GetDefaultFontStyle(TEXT("Bold"), 10))
 					.ColorAndOpacity(SFPTheme::Orange)
@@ -814,7 +835,7 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPlanningTab()
 				.AutoHeight()
 				.Padding(0.0f, 0.0f, 0.0f, 3.0f)
 				[
-					SNew(STextBlock)
+					SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 					.Text(SFPLocalization::Text(TEXT("FÖRDERBAND")))
 					.ColorAndOpacity(SFPTheme::MutedText)
 				]
@@ -822,13 +843,13 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPlanningTab()
 				.AutoHeight()
 				.Padding(0.0f, 0.0f, 0.0f, 6.0f)
 				[
-					SAssignNew(ConveyorCombo, SComboBox<TSharedPtr<FSFPTransportChoice>>)
+					SAssignNew(ConveyorCombo, SComboBox<TSharedPtr<FSFPTransportChoice>>).ComboBoxStyle(&SFPPlannerStyle::Combo())
 					.OptionsSource(&ConveyorChoices)
 					.InitiallySelectedItem(SelectedConveyor)
 					.OnGenerateWidget(this, &SSFPPlannerWindow::HandleGenerateTransportWidget)
 					.OnSelectionChanged(this, &SSFPPlannerWindow::HandleConveyorSelected)
 					[
-						SNew(STextBlock)
+						SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 						.Text(this, &SSFPPlannerWindow::GetSelectedConveyorText)
 						.ColorAndOpacity(SFPTheme::Text)
 					]
@@ -837,7 +858,7 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPlanningTab()
 				.AutoHeight()
 				.Padding(0.0f, 0.0f, 0.0f, 3.0f)
 				[
-					SNew(STextBlock)
+					SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 					.Text(SFPLocalization::Text(TEXT("FÖRDERLIFT")))
 					.ColorAndOpacity(SFPTheme::MutedText)
 				]
@@ -845,30 +866,39 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPlanningTab()
 				.AutoHeight()
 				.Padding(0.0f, 0.0f, 0.0f, 7.0f)
 				[
-					SAssignNew(ConveyorLiftCombo, SComboBox<TSharedPtr<FSFPTransportChoice>>)
+					SAssignNew(ConveyorLiftCombo, SComboBox<TSharedPtr<FSFPTransportChoice>>).ComboBoxStyle(&SFPPlannerStyle::Combo())
 					.OptionsSource(&ConveyorLiftChoices)
 					.InitiallySelectedItem(SelectedConveyorLift)
 					.OnGenerateWidget(this, &SSFPPlannerWindow::HandleGenerateTransportWidget)
 					.OnSelectionChanged(this, &SSFPPlannerWindow::HandleConveyorLiftSelected)
 					[
-						SNew(STextBlock)
+						SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 						.Text(this, &SSFPPlannerWindow::GetSelectedConveyorLiftText)
 						.ColorAndOpacity(SFPTheme::Text)
 					]
 				]
 
+                + SVerticalBox::Slot().AutoHeight().Padding(0,3)
+                [ SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).Text(SFPLocalization::Text(TEXT("PIPELINE"))).ColorAndOpacity(SFPTheme::MutedText) ]
+                + SVerticalBox::Slot().AutoHeight().Padding(0,0,0,7)
+                [ SAssignNew(PipelineCombo, SComboBox<TSharedPtr<FSFPTransportChoice>>).ComboBoxStyle(&SFPPlannerStyle::Combo())
+                    .OptionsSource(&PipelineChoices).InitiallySelectedItem(SelectedPipeline)
+                    .OnGenerateWidget(this, &SSFPPlannerWindow::HandleGenerateTransportWidget)
+                    .OnSelectionChanged(this, &SSFPPlannerWindow::HandlePipelineSelected)
+                    [ SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).Text(this, &SSFPPlannerWindow::GetSelectedPipelineText) ] ]
+
 				+ SVerticalBox::Slot()
 				.AutoHeight()
 				.Padding(0.0f, 7.0f, 0.0f, 3.0f)
 				[
-					SNew(STextBlock)
+					SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 					.Text(SFPLocalization::Text(TEXT("Mittlere Verbindungslänge für die Kostenschätzung (m)")))
 					.ColorAndOpacity(SFPTheme::MutedText)
 				]
 				+ SVerticalBox::Slot()
 				.AutoHeight()
 				[
-					SNew(SNumericEntryBox<double>)
+					SNew(SNumericEntryBox<double>).EditableTextBoxStyle(&SFPPlannerStyle::Input())
 					.AllowSpin(true)
 					.MinValue(0.5)
 					.MaxValue(1000.0)
@@ -883,13 +913,13 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPlanningTab()
 				.AutoHeight()
 				.Padding(0.0f, 10.0f, 0.0f, 0.0f)
 				[
-					SNew(SButton)
+					SNew(SButton).ButtonStyle(&SFPPlannerStyle::Button())
 					.HAlign(HAlign_Center)
 					.ContentPadding(FMargin(10.0f, 7.0f))
-					.ButtonColorAndOpacity(SFPTheme::Orange)
+					.ButtonStyle(&SFPPlannerStyle::PrimaryButton())
 					.OnClicked(this, &SSFPPlannerWindow::HandleCalculate)
 					[
-						SNew(STextBlock)
+						SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 							.Text_Lambda([this]()
 							{
 								const bool bEditingPowerPlan = CurrentPlan.IsValid()
@@ -908,7 +938,7 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPlanningTab()
 		.Value(0.40f)
 		[
 			SNew(SBorder)
-			.BorderImage(FCoreStyle::Get().GetBrush(TEXT("WhiteBrush")))
+			.BorderImage(SFPPlannerStyle::Card())
 			.BorderBackgroundColor(SFPTheme::Panel)
 			.Padding(12.0f)
 			[
@@ -922,7 +952,7 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPlanningTab()
 					.FillWidth(1.0f)
 					.VAlign(VAlign_Center)
 					[
-						SNew(STextBlock)
+						SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 						.Text(SFPLocalization::Text(TEXT("REZEPTE & ROHSTOFFGEWINNUNG")))
 						.Font(FCoreStyle::GetDefaultFontStyle(TEXT("Bold"), 13))
 						.ColorAndOpacity(SFPTheme::Yellow)
@@ -930,7 +960,7 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPlanningTab()
 					+ SHorizontalBox::Slot()
 					.AutoWidth()
 					[
-						SNew(SButton)
+						SNew(SButton).ButtonStyle(&SFPPlannerStyle::Button())
 						.Text(SFPLocalization::Text(TEXT("AUTOMATIK")))
 						.OnClicked(this, &SSFPPlannerWindow::HandleResetRecipeChoices)
 					]
@@ -947,7 +977,7 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPlanningTab()
 				.AutoHeight()
 				.Padding(0.0f, 12.0f, 0.0f, 6.0f)
 				[
-					SNew(STextBlock)
+					SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 					.Text(SFPLocalization::Text(TEXT("PLANSTATUS")))
 					.Font(FCoreStyle::GetDefaultFontStyle(TEXT("Bold"), 12))
 					.ColorAndOpacity(SFPTheme::Orange)
@@ -956,14 +986,14 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPlanningTab()
 				.FillHeight(0.38f)
 				[
 					SNew(SBorder)
-					.BorderImage(FCoreStyle::Get().GetBrush(TEXT("WhiteBrush")))
+					.BorderImage(SFPPlannerStyle::Card())
 					.BorderBackgroundColor(SFPTheme::Header)
 					.Padding(9.0f)
 					[
-						SNew(SScrollBox)
+						SNew(SScrollBox).ScrollBarStyle(&SFPPlannerStyle::ScrollBar())
 						+ SScrollBox::Slot()
 						[
-							SNew(STextBlock)
+							SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 							.Text(this, &SSFPPlannerWindow::GetStatusText)
 							.AutoWrapText(true)
 							.ColorAndOpacity(SFPTheme::Text)
@@ -976,7 +1006,7 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPlanningTab()
 		.Value(0.30f)
 		[
 			SNew(SBorder)
-			.BorderImage(FCoreStyle::Get().GetBrush(TEXT("WhiteBrush")))
+			.BorderImage(SFPPlannerStyle::Card())
 			.BorderBackgroundColor(SFPTheme::Panel)
 			.Padding(12.0f)
 			[
@@ -985,7 +1015,7 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPlanningTab()
 				.AutoHeight()
 				.Padding(0.0f, 0.0f, 0.0f, 5.0f)
 				[
-					SNew(STextBlock)
+					SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 					.Text(SFPLocalization::Text(TEXT("MASCHINENEINSTELLUNGEN")))
 					.Font(FCoreStyle::GetDefaultFontStyle(TEXT("Bold"), 13))
 					.ColorAndOpacity(SFPTheme::Yellow)
@@ -994,16 +1024,25 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPlanningTab()
 				.AutoHeight()
 				.Padding(0.0f, 0.0f, 0.0f, 5.0f)
 				[
-					SNew(STextBlock)
+					SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 					.AutoWrapText(true)
 					.ColorAndOpacity(SFPTheme::MutedText)
 					.Text(SFPLocalization::Text(TEXT("Maschinenvariante, Takt, Somersloops und Brennstoff werden pro Produktionsstufe eingestellt.")))
 				]
+                + SVerticalBox::Slot().AutoHeight().Padding(0,0,0,6)
+                [ SNew(SSearchBox)
+                  .HintText(SFPLocalization::Text(SFPLocalization::Select(TEXT("Maschine, Rezept oder Mod suchen"),TEXT("Search machine, recipe or mod"))))
+                  .OnTextChanged_Lambda([this](const FText& Text){MachineSettingsSearch=Text.ToString().TrimStartAndEnd();RefreshMachineSettings();}) ]
+                + SVerticalBox::Slot().AutoHeight().Padding(0,0,0,6)
+                [ SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).AutoWrapText(true)
+                  .Text(SFPLocalization::Text(SFPLocalization::Select(
+                    TEXT("Gezeigt werden Rezepte des aktuellen Plans. Fehlt eine Maschine? Freischaltungsfilter und Rezeptwahl prüfen, dann neu berechnen."),
+                    TEXT("Showing recipes in the current plan. Missing a machine? Check unlocked-recipe filtering and recipe selection, then recalculate.")))) ]
 				+ SVerticalBox::Slot()
 				.AutoHeight()
 				.Padding(0.0f, 0.0f, 0.0f, 6.0f)
 				[
-					SNew(STextBlock)
+					SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 					.AutoWrapText(true)
 					.ColorAndOpacity(SFPTheme::Orange)
 					.Visibility_Lambda([this]() { return MachineGuidanceState == 0 ? EVisibility::Collapsed : EVisibility::Visible; })
@@ -1016,11 +1055,11 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPlanningTab()
 				.FillHeight(1.0f)
 				[
 					SNew(SBorder)
-					.BorderImage(FCoreStyle::Get().GetBrush(TEXT("WhiteBrush")))
+					.BorderImage(SFPPlannerStyle::Card())
 					.BorderBackgroundColor(SFPTheme::Header)
 					.Padding(6.0f)
 					[
-						SNew(SScrollBox)
+						SNew(SScrollBox).ScrollBarStyle(&SFPPlannerStyle::ScrollBar())
 						+ SScrollBox::Slot()
 						[
 							SAssignNew(MachineSettingsBox, SVerticalBox)
@@ -1040,16 +1079,19 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPowerTab()
 		.Value(0.42f)
 		[
 			SNew(SBorder)
-			.BorderImage(FCoreStyle::Get().GetBrush(TEXT("WhiteBrush")))
+			.BorderImage(SFPPlannerStyle::Card())
 			.BorderBackgroundColor(SFPTheme::Panel)
 			.Padding(16.0f)
 			[
-				SNew(SVerticalBox)
+				SNew(SScrollBox).ScrollBarStyle(&SFPPlannerStyle::ScrollBar())
+                + SScrollBox::Slot()
+                [
+                SNew(SVerticalBox)
 				+ SVerticalBox::Slot()
 				.AutoHeight()
 				.Padding(0.0f, 0.0f, 0.0f, 6.0f)
 				[
-					SNew(STextBlock)
+					SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 					.Text(SFPLocalization::Text(TEXT("STROMVERSORGUNG PLANEN")))
 					.Font(FCoreStyle::GetDefaultFontStyle(TEXT("Bold"), 16))
 					.ColorAndOpacity(SFPTheme::Yellow)
@@ -1058,7 +1100,7 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPowerTab()
 				.AutoHeight()
 				.Padding(0.0f, 0.0f, 0.0f, 16.0f)
 				[
-					SNew(STextBlock)
+					SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 					.Text(SFPLocalization::Text(TEXT("Generatoren, modulare Komponenten und Brennstoffe kommen direkt aus dem aktiven Spielstand. Die vollständige Erzeugungskette wird in den Produktionsgraphen aufgenommen.")))
 					.AutoWrapText(true)
 					.ColorAndOpacity(SFPTheme::MutedText)
@@ -1067,12 +1109,12 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPowerTab()
 				.AutoHeight()
 				.Padding(0.0f, 0.0f, 0.0f, 5.0f)
 				[
-					SNew(SCheckBox)
+					SNew(SCheckBox).Style(&SFPPlannerStyle::Check())
 					.IsChecked(this, &SSFPPlannerWindow::GetUseFactoryPowerDemandState)
-					.IsEnabled_Lambda([this]() { return LastFactoryPowerDemandMW > KINDA_SMALL_NUMBER; })
+					.IsEnabled_Lambda([this]() { return LastFactoryPowerDemandMW > KINDA_SMALL_NUMBER && !bPowerFromInputs; })
 					.OnCheckStateChanged(this, &SSFPPlannerWindow::HandleUseFactoryPowerDemandChanged)
 					[
-						SNew(STextBlock)
+						SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 						.Text(SFPLocalization::Text(TEXT("STROMBEDARF DES AKTUELLEN FABRIKPLANS ALS ZIEL VERWENDEN")))
 						.ColorAndOpacity(SFPTheme::Text)
 					]
@@ -1081,16 +1123,18 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPowerTab()
 				.AutoHeight()
 				.Padding(0.0f, 0.0f, 0.0f, 12.0f)
 				[
-					SNew(STextBlock)
+					SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 					.Text(this, &SSFPPlannerWindow::GetFactoryPowerDemandText)
 					.AutoWrapText(true)
 					.ColorAndOpacity(SFPTheme::MutedText)
 				]
+				+ SVerticalBox::Slot().AutoHeight().Padding(0,4,0,12)
+                [ BuildPowerSupplyControls() ]
 				+ SVerticalBox::Slot()
 				.AutoHeight()
 				.Padding(0.0f, 0.0f, 0.0f, 3.0f)
 				[
-					SNew(STextBlock)
+					SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 					.Text(SFPLocalization::Text(TEXT("GEWÜNSCHTE NETTOLEISTUNG (MW)")))
 					.Font(FCoreStyle::GetDefaultFontStyle(TEXT("Bold"), 10))
 					.ColorAndOpacity(SFPTheme::Orange)
@@ -1099,13 +1143,13 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPowerTab()
 				.AutoHeight()
 				.Padding(0.0f, 0.0f, 0.0f, 10.0f)
 				[
-					SNew(SNumericEntryBox<double>)
+					SNew(SNumericEntryBox<double>).EditableTextBoxStyle(&SFPPlannerStyle::Input())
 					.AllowSpin(true)
 					.MinValue(0.1)
 					.MaxValue(1000000000.0)
 					.MinSliderValue(1.0)
 					.MaxSliderValue(10000.0)
-					.IsEnabled_Lambda([this]() { return !bUseCurrentFactoryPowerDemand; })
+					.IsEnabled_Lambda([this]() { return !bUseCurrentFactoryPowerDemand && !bPowerFromInputs; })
 					.Value(this, &SSFPPlannerWindow::GetPowerTargetNetMW)
 					.OnValueChanged(this, &SSFPPlannerWindow::HandlePowerTargetNetMWChanged)
 				]
@@ -1113,7 +1157,7 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPowerTab()
 				.AutoHeight()
 				.Padding(0.0f, 0.0f, 0.0f, 3.0f)
 				[
-					SNew(STextBlock)
+					SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 					.Text(SFPLocalization::Text(TEXT("SICHERHEITSRESERVE (%)")))
 					.Font(FCoreStyle::GetDefaultFontStyle(TEXT("Bold"), 10))
 					.ColorAndOpacity(SFPTheme::Orange)
@@ -1122,7 +1166,7 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPowerTab()
 				.AutoHeight()
 				.Padding(0.0f, 0.0f, 0.0f, 10.0f)
 				[
-					SNew(SNumericEntryBox<double>)
+					SNew(SNumericEntryBox<double>).EditableTextBoxStyle(&SFPPlannerStyle::Input())
 					.AllowSpin(true)
 					.MinValue(0.0)
 					.MaxValue(500.0)
@@ -1135,7 +1179,7 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPowerTab()
 				.AutoHeight()
 				.Padding(0.0f, 2.0f, 0.0f, 3.0f)
 				[
-					SNew(STextBlock)
+					SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 					.Text(SFPLocalization::Text(TEXT("ALIEN POWER AUGMENTER")))
 					.Font(FCoreStyle::GetDefaultFontStyle(TEXT("Bold"), 10))
 					.ColorAndOpacity(SFPTheme::Orange)
@@ -1144,7 +1188,7 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPowerTab()
 				.AutoHeight()
 				.Padding(0.0f, 0.0f, 0.0f, 4.0f)
 				[
-					SNew(STextBlock)
+					SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 					.Text(SFPLocalization::Text(TEXT("Augmenter werden als Teil desselben Stromnetzes berechnet. Mit Matrix versorgte Augmenter planen zusätzlich den Matrix-Bedarf und dessen Produktionskette.")))
 					.AutoWrapText(true)
 					.ColorAndOpacity(SFPTheme::MutedText)
@@ -1158,14 +1202,14 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPowerTab()
 					.FillWidth(0.56f)
 					.VAlign(VAlign_Center)
 					[
-						SNew(STextBlock)
+						SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 						.Text(SFPLocalization::Text(TEXT("Passiv (+Basisleistung / Netzboost)")))
 						.ColorAndOpacity(SFPTheme::Text)
 					]
 					+ SHorizontalBox::Slot()
 					.FillWidth(0.44f)
 					[
-						SNew(SNumericEntryBox<int32>)
+						SNew(SNumericEntryBox<int32>).EditableTextBoxStyle(&SFPPlannerStyle::Input())
 						.AllowSpin(true)
 						.MinValue(0)
 						.MaxValue(10000)
@@ -1184,14 +1228,14 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPowerTab()
 					.FillWidth(0.56f)
 					.VAlign(VAlign_Center)
 					[
-						SNew(STextBlock)
+						SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 						.Text(SFPLocalization::Text(TEXT("Mit Alien Power Matrix versorgt")))
 						.ColorAndOpacity(SFPTheme::Text)
 					]
 					+ SHorizontalBox::Slot()
 					.FillWidth(0.44f)
 					[
-						SNew(SNumericEntryBox<int32>)
+						SNew(SNumericEntryBox<int32>).EditableTextBoxStyle(&SFPPlannerStyle::Input())
 						.AllowSpin(true)
 						.MinValue(0)
 						.MaxValue(10000)
@@ -1205,11 +1249,11 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPowerTab()
 				.AutoHeight()
 				.Padding(0.0f, 0.0f, 0.0f, 10.0f)
 				[
-					SNew(SCheckBox)
+					SNew(SCheckBox).Style(&SFPPlannerStyle::Check())
 					.IsChecked(this, &SSFPPlannerWindow::GetOnlyAvailableState)
 					.OnCheckStateChanged(this, &SSFPPlannerWindow::HandleOnlyAvailableChanged)
 					[
-						SNew(STextBlock)
+						SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 						.Text(SFPLocalization::Text(TEXT("Nur freigeschaltete Generatoren, Komponenten, Brennstoffe und Rezepte")))
 						.ColorAndOpacity(SFPTheme::Text)
 					]
@@ -1218,7 +1262,7 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPowerTab()
 				.AutoHeight()
 				.Padding(0.0f, 0.0f, 0.0f, 3.0f)
 				[
-					SNew(STextBlock)
+					SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 					.Text(SFPLocalization::Text(TEXT("GENERATOR")))
 					.ColorAndOpacity(SFPTheme::MutedText)
 				]
@@ -1226,13 +1270,13 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPowerTab()
 				.AutoHeight()
 				.Padding(0.0f, 0.0f, 0.0f, 10.0f)
 				[
-					SAssignNew(PowerGeneratorCombo, SComboBox<TSharedPtr<FSFPPowerGeneratorOption>>)
+					SAssignNew(PowerGeneratorCombo, SComboBox<TSharedPtr<FSFPPowerGeneratorOption>>).ComboBoxStyle(&SFPPlannerStyle::Combo())
 					.OptionsSource(&PowerGeneratorChoices)
 					.InitiallySelectedItem(SelectedPowerGenerator)
 					.OnGenerateWidget(this, &SSFPPlannerWindow::HandleGeneratePowerGeneratorWidget)
 					.OnSelectionChanged(this, &SSFPPlannerWindow::HandlePowerGeneratorSelected)
 					[
-						SNew(STextBlock)
+						SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 						.Text(this, &SSFPPlannerWindow::GetSelectedPowerGeneratorText)
 						.ColorAndOpacity(SFPTheme::Text)
 					]
@@ -1241,7 +1285,7 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPowerTab()
 				.AutoHeight()
 				.Padding(0.0f, 0.0f, 0.0f, 3.0f)
 				[
-					SNew(STextBlock)
+					SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 					.Text(SFPLocalization::Text(TEXT("GENERATOR-TAKT (%)")))
 					.ColorAndOpacity(SFPTheme::MutedText)
 				]
@@ -1249,7 +1293,7 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPowerTab()
 				.AutoHeight()
 				.Padding(0.0f, 0.0f, 0.0f, 4.0f)
 				[
-					SNew(SNumericEntryBox<double>)
+					SNew(SNumericEntryBox<double>).EditableTextBoxStyle(&SFPPlannerStyle::Input())
 					.AllowSpin(true)
 					.MinValue(this, &SSFPPlannerWindow::GetPowerGeneratorMinClockPercent)
 					.MaxValue(this, &SSFPPlannerWindow::GetPowerGeneratorMaxClockPercent)
@@ -1262,7 +1306,7 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPowerTab()
 				.AutoHeight()
 				.Padding(0.0f, 0.0f, 0.0f, 10.0f)
 				[
-					SNew(STextBlock)
+					SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 					.Text_Lambda([this]()
 					{
 						const double Clock = PowerGeneratorClockPercent;
@@ -1281,7 +1325,7 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPowerTab()
 				.AutoHeight()
 				.Padding(0.0f, 0.0f, 0.0f, 3.0f)
 				[
-					SNew(STextBlock)
+					SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 					.Text(SFPLocalization::Text(TEXT("BRENNSTOFF / BETRIEBSART")))
 					.ColorAndOpacity(SFPTheme::MutedText)
 				]
@@ -1289,13 +1333,13 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPowerTab()
 				.AutoHeight()
 				.Padding(0.0f, 0.0f, 0.0f, 10.0f)
 				[
-					SAssignNew(PowerFuelCombo, SComboBox<TSharedPtr<FSFPPowerFuelOption>>)
+					SAssignNew(PowerFuelCombo, SComboBox<TSharedPtr<FSFPPowerFuelOption>>).ComboBoxStyle(&SFPPlannerStyle::Combo())
 					.OptionsSource(&PowerFuelChoices)
 					.InitiallySelectedItem(SelectedPowerFuel)
 					.OnGenerateWidget(this, &SSFPPlannerWindow::HandleGeneratePowerFuelWidget)
 					.OnSelectionChanged(this, &SSFPPlannerWindow::HandlePowerFuelSelected)
 					[
-						SNew(STextBlock)
+						SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 						.Text(this, &SSFPPlannerWindow::GetSelectedPowerFuelText)
 						.ColorAndOpacity(SFPTheme::Text)
 					]
@@ -1304,7 +1348,7 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPowerTab()
 				.AutoHeight()
 				.Padding(0.0f, 0.0f, 0.0f, 3.0f)
 				[
-					SNew(STextBlock)
+					SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 					.Text(SFPLocalization::Text(TEXT("MITTLERE VERBINDUNGSLÄNGE (M)")))
 					.ColorAndOpacity(SFPTheme::MutedText)
 				]
@@ -1312,7 +1356,7 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPowerTab()
 				.AutoHeight()
 				.Padding(0.0f, 0.0f, 0.0f, 14.0f)
 				[
-					SNew(SNumericEntryBox<double>)
+					SNew(SNumericEntryBox<double>).EditableTextBoxStyle(&SFPPlannerStyle::Input())
 					.AllowSpin(true)
 					.MinValue(0.5)
 					.MaxValue(1000.0)
@@ -1324,14 +1368,14 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPowerTab()
 				+ SVerticalBox::Slot()
 				.AutoHeight()
 				[
-					SNew(SButton)
+					SNew(SButton).ButtonStyle(&SFPPlannerStyle::Button())
 					.HAlign(HAlign_Center)
 					.ContentPadding(FMargin(10.0f, 8.0f))
-					.ButtonColorAndOpacity(SFPTheme::Orange)
+					.ButtonStyle(&SFPPlannerStyle::PrimaryButton())
 					.OnClicked(this, &SSFPPlannerWindow::HandleCalculatePower)
 					[
-						SNew(STextBlock)
-						.Text(SFPLocalization::Text(TEXT("STROM- & BRENNSTOFFPRODUKTION BERECHNEN")))
+						SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
+						.Text_Lambda([this](){return SFPLocalization::Text(bPowerFromInputs ? SFPLocalization::Select(TEXT("MAXIMUM AUS MEINEN EINGÄNGEN BERECHNEN"),TEXT("CALCULATE MAXIMUM FROM MY INPUTS")) : SFPLocalization::Select(TEXT("STROM- & BRENNSTOFFPRODUKTION BERECHNEN"),TEXT("CALCULATE POWER & FUEL PRODUCTION")));})
 						.Font(FCoreStyle::GetDefaultFontStyle(TEXT("Bold"), 11))
 					]
 				]
@@ -1339,14 +1383,15 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPowerTab()
 				.AutoHeight()
 				.Padding(0.0f, 6.0f, 0.0f, 0.0f)
 				[
-					SNew(SButton)
+					SNew(SButton).ButtonStyle(&SFPPlannerStyle::Button())
 					.HAlign(HAlign_Center)
 					.ContentPadding(FMargin(10.0f, 8.0f))
-					.ButtonColorAndOpacity(SFPTheme::Cyan)
-					.OnClicked(this, &SSFPPlannerWindow::HandleCalculateMaximumPower)
+					.ButtonStyle(&SFPPlannerStyle::PrimaryButton())
+					.IsEnabled_Lambda([this](){return !bPowerFromInputs;})
+                    .OnClicked(this, &SSFPPlannerWindow::HandleCalculateMaximumPower)
 					[
-						SNew(STextBlock)
-						.Text(SFPLocalization::Text(TEXT("MAXIMAL MÖGLICHE NETTOLEISTUNG BERECHNEN")))
+						SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
+						.Text(SFPLocalization::Text(SFPLocalization::Select(TEXT("MAXIMUM AUS WELTRESSOURCEN BERECHNEN"),TEXT("CALCULATE WORLD RESOURCE MAXIMUM"))))
 						.Font(FCoreStyle::GetDefaultFontStyle(TEXT("Bold"), 11))
 					]
 				]
@@ -1354,8 +1399,9 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPowerTab()
 				.AutoHeight()
 				.Padding(0.0f, 5.0f, 0.0f, 0.0f)
 				[
-					SNew(STextBlock)
-					.Text(this, &SSFPPlannerWindow::GetMaximumPowerEstimateText)
+					SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
+					.Visibility_Lambda([this](){return bPowerFromInputs?EVisibility::Collapsed:EVisibility::Visible;})
+                    .Text(this, &SSFPPlannerWindow::GetMaximumPowerEstimateText)
 					.AutoWrapText(true)
 					.ColorAndOpacity(SFPTheme::Cyan)
 				]
@@ -1363,27 +1409,32 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPowerTab()
 				.AutoHeight()
 				.Padding(0.0f, 4.0f, 0.0f, 0.0f)
 				[
-					SNew(STextBlock)
-					.Text(SFPLocalization::Text(TEXT("Zuerst einmal normal berechnen und im Reiter Planung Miner, Bohrköpfe, Module, Betriebsflüssigkeiten und verfügbare Reinheiten bestätigen.")))
+					SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
+					.Visibility_Lambda([this](){return bPowerFromInputs?EVisibility::Collapsed:EVisibility::Visible;})
+                    .Text(SFPLocalization::Text(TEXT("Zuerst einmal normal berechnen und im Reiter Planung Miner, Bohrköpfe, Module, Betriebsflüssigkeiten und verfügbare Reinheiten bestätigen.")))
 					.AutoWrapText(true)
 					.ColorAndOpacity(SFPTheme::MutedText)
 				]
-			]
+			 ]
+            ]
 		]
 		+ SSplitter::Slot()
 		.Value(0.58f)
 		[
 			SNew(SBorder)
-			.BorderImage(FCoreStyle::Get().GetBrush(TEXT("WhiteBrush")))
+			.BorderImage(SFPPlannerStyle::Card())
 			.BorderBackgroundColor(SFPTheme::Panel)
 			.Padding(16.0f)
 			[
-				SNew(SVerticalBox)
+				SNew(SScrollBox).ScrollBarStyle(&SFPPlannerStyle::ScrollBar())
+                + SScrollBox::Slot()
+                [
+                SNew(SVerticalBox)
 				+ SVerticalBox::Slot()
 				.AutoHeight()
 				.Padding(0.0f, 0.0f, 0.0f, 10.0f)
 				[
-					SNew(STextBlock)
+					SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 					.Text(SFPLocalization::Text(TEXT("NETZBILANZ & ERZEUGUNGSKETTE")))
 					.Font(FCoreStyle::GetDefaultFontStyle(TEXT("Bold"), 16))
 					.ColorAndOpacity(SFPTheme::Yellow)
@@ -1392,14 +1443,14 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPowerTab()
 				.FillHeight(1.0f)
 				[
 					SNew(SBorder)
-					.BorderImage(FCoreStyle::Get().GetBrush(TEXT("WhiteBrush")))
+					.BorderImage(SFPPlannerStyle::Card())
 					.BorderBackgroundColor(SFPTheme::Header)
 					.Padding(14.0f)
 					[
-						SNew(SScrollBox)
+						SNew(SScrollBox).ScrollBarStyle(&SFPPlannerStyle::ScrollBar())
 						+ SScrollBox::Slot()
 						[
-							SNew(STextBlock)
+							SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 							.Text(this, &SSFPPlannerWindow::GetPowerSummaryText)
 							.AutoWrapText(true)
 							.Font(FCoreStyle::GetDefaultFontStyle(TEXT("Regular"), 12))
@@ -1407,14 +1458,15 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildPowerTab()
 						]
 					]
 				]
-			]
+			 ]
+            ]
 		];
 }
 
 TSharedRef<SWidget> SSFPPlannerWindow::BuildMachinesTab()
 {
 	return SNew(SBorder)
-		.BorderImage(FCoreStyle::Get().GetBrush(TEXT("WhiteBrush")))
+		.BorderImage(SFPPlannerStyle::Card())
 		.BorderBackgroundColor(SFPTheme::Panel)
 		.Padding(16.0f)
 		[
@@ -1423,7 +1475,7 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildMachinesTab()
 			.AutoHeight()
 			.Padding(0.0f, 0.0f, 0.0f, 10.0f)
 			[
-				SNew(STextBlock)
+				SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 				.Text(SFPLocalization::Text(TEXT("MASCHINENÜBERSICHT")))
 				.Font(FCoreStyle::GetDefaultFontStyle(TEXT("Bold"), 16))
 				.ColorAndOpacity(SFPTheme::Yellow)
@@ -1432,14 +1484,14 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildMachinesTab()
 			.FillHeight(1.0f)
 			[
 				SNew(SBorder)
-				.BorderImage(FCoreStyle::Get().GetBrush(TEXT("WhiteBrush")))
+				.BorderImage(SFPPlannerStyle::Card())
 				.BorderBackgroundColor(SFPTheme::Header)
 				.Padding(14.0f)
 				[
-					SNew(SScrollBox)
+					SNew(SScrollBox).ScrollBarStyle(&SFPPlannerStyle::ScrollBar())
 					+ SScrollBox::Slot()
 					[
-						SNew(STextBlock)
+						SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 						.Text(this, &SSFPPlannerWindow::GetMachineSummaryText)
 						.AutoWrapText(true)
 						.Font(FCoreStyle::GetDefaultFontStyle(TEXT("Regular"), 12))
@@ -1458,7 +1510,7 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildResourcesTab()
 		.Value(0.42f)
 		[
 			SNew(SBorder)
-			.BorderImage(FCoreStyle::Get().GetBrush(TEXT("WhiteBrush")))
+			.BorderImage(SFPPlannerStyle::Card())
 			.BorderBackgroundColor(SFPTheme::Panel)
 			.Padding(14.0f)
 			[
@@ -1467,7 +1519,7 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildResourcesTab()
 				.AutoHeight()
 				.Padding(0.0f, 0.0f, 0.0f, 5.0f)
 				[
-					SNew(STextBlock)
+					SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 					.Text(SFPLocalization::Text(TEXT("VERFÜGBARE ROHSTOFFE PRO MINUTE")))
 					.Font(FCoreStyle::GetDefaultFontStyle(TEXT("Bold"), 13))
 					.ColorAndOpacity(SFPTheme::Yellow)
@@ -1476,7 +1528,7 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildResourcesTab()
 				.AutoHeight()
 				.Padding(0.0f, 0.0f, 0.0f, 9.0f)
 				[
-					SNew(STextBlock)
+					SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 					.Text(SFPLocalization::Text(TEXT("Werte anpassen; der knappste Eingang skaliert alle Endproduktraten proportional.")))
 					.AutoWrapText(true)
 					.ColorAndOpacity(SFPTheme::MutedText)
@@ -1493,14 +1545,14 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildResourcesTab()
 				.AutoHeight()
 				.Padding(0.0f, 10.0f, 0.0f, 0.0f)
 				[
-					SNew(SButton)
+					SNew(SButton).ButtonStyle(&SFPPlannerStyle::Button())
 					.HAlign(HAlign_Center)
 					.ContentPadding(FMargin(10.0f, 7.0f))
-					.ButtonColorAndOpacity(SFPTheme::Orange)
+					.ButtonStyle(&SFPPlannerStyle::PrimaryButton())
 					.ToolTipText(SFPLocalization::Text(TEXT("Aus allen eingetragenen Rohstofflimits neu berechnen")))
 					.OnClicked(this, &SSFPPlannerWindow::HandleCalculateFromInputs)
 					[
-						SNew(STextBlock)
+						SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 						.Text(SFPLocalization::Text(TEXT("AUS ROHSTOFFLIMITS BERECHNEN")))
 						.Font(FCoreStyle::GetDefaultFontStyle(TEXT("Bold"), 10))
 					]
@@ -1511,7 +1563,7 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildResourcesTab()
 		.Value(0.58f)
 		[
 			SNew(SBorder)
-			.BorderImage(FCoreStyle::Get().GetBrush(TEXT("WhiteBrush")))
+			.BorderImage(SFPPlannerStyle::Card())
 			.BorderBackgroundColor(SFPTheme::Panel)
 			.Padding(14.0f)
 			[
@@ -1520,7 +1572,7 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildResourcesTab()
 				.AutoHeight()
 				.Padding(0.0f, 0.0f, 0.0f, 10.0f)
 				[
-					SNew(STextBlock)
+					SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 					.Text(SFPLocalization::Text(TEXT("BEDARF, TRANSPORT UND BAUKOSTEN")))
 					.Font(FCoreStyle::GetDefaultFontStyle(TEXT("Bold"), 13))
 					.ColorAndOpacity(SFPTheme::Yellow)
@@ -1529,14 +1581,14 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildResourcesTab()
 				.FillHeight(1.0f)
 				[
 					SNew(SBorder)
-					.BorderImage(FCoreStyle::Get().GetBrush(TEXT("WhiteBrush")))
+					.BorderImage(SFPPlannerStyle::Card())
 					.BorderBackgroundColor(SFPTheme::Header)
 					.Padding(12.0f)
 					[
-						SNew(SScrollBox)
+						SNew(SScrollBox).ScrollBarStyle(&SFPPlannerStyle::ScrollBar())
 						+ SScrollBox::Slot()
 						[
-							SNew(STextBlock)
+							SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 							.Text(this, &SSFPPlannerWindow::GetResourceSummaryText)
 							.AutoWrapText(true)
 							.Font(FCoreStyle::GetDefaultFontStyle(TEXT("Regular"), 11))
@@ -1550,75 +1602,51 @@ TSharedRef<SWidget> SSFPPlannerWindow::BuildResourcesTab()
 
 TSharedRef<SWidget> SSFPPlannerWindow::BuildGraphTab()
 {
-	return SNew(SBorder)
-		.BorderImage(FCoreStyle::Get().GetBrush(TEXT("WhiteBrush")))
-		.BorderBackgroundColor(SFPTheme::Panel)
-		.Padding(6.0f)
-		[
-			SNew(SVerticalBox)
-			+ SVerticalBox::Slot()
-			.AutoHeight()
-			.Padding(8.0f, 4.0f, 8.0f, 8.0f)
-			[
-				SNew(SHorizontalBox)
-				+ SHorizontalBox::Slot()
-				.AutoWidth()
-				.VAlign(VAlign_Center)
-				.Padding(0.0f, 0.0f, 16.0f, 0.0f)
-				[
-					SNew(STextBlock)
-					.Text(SFPLocalization::Text(TEXT("PRODUKTIONSGRAPH")))
-					.Font(FCoreStyle::GetDefaultFontStyle(TEXT("Bold"), 14))
-					.ColorAndOpacity(SFPTheme::Yellow)
-				]
-				+ SHorizontalBox::Slot()
-				.FillWidth(1.0f)
-				.VAlign(VAlign_Center)
-				[
-					SNew(STextBlock)
-					.Text(SFPLocalization::Text(TEXT("Kästchen: erledigt/offen   •   Mausrad: Zoom   •   Linke Maustaste: Knoten ziehen   •   Mitte/Rechts: Ansicht verschieben")))
-					.ColorAndOpacity(SFPTheme::MutedText)
-				]
-				+ SHorizontalBox::Slot()
-				.AutoWidth()
-				.VAlign(VAlign_Center)
-				.Padding(12.0f, 0.0f, 0.0f, 0.0f)
-				[
-					SNew(STextBlock)
-					.Text(this, &SSFPPlannerWindow::GetGraphProgressText)
-					.Font(FCoreStyle::GetDefaultFontStyle(TEXT("Bold"), 10))
-					.ColorAndOpacity(SFPTheme::Cyan)
-				]
-				+ SHorizontalBox::Slot()
-				.AutoWidth()
-				.Padding(10.0f, 0.0f, 0.0f, 0.0f)
-				[
-					SNew(SButton)
-					.Text(SFPLocalization::Text(TEXT("AUTOMATISCH ANORDNEN")))
-					.OnClicked(this, &SSFPPlannerWindow::HandleAutoArrangeGraph)
-				]
-				+ SHorizontalBox::Slot()
-				.AutoWidth()
-				.Padding(6.0f, 0.0f, 0.0f, 0.0f)
-				[
-					SNew(SButton)
-					.Text(SFPLocalization::Text(TEXT("FIT GRAPH")))
-					.OnClicked(this, &SSFPPlannerWindow::HandleResetGraph)
-				]
-			]
-			+ SVerticalBox::Slot()
-			.FillHeight(1.0f)
-			[
-				SNew(SBorder)
-				.BorderImage(FCoreStyle::Get().GetBrush(TEXT("WhiteBrush")))
-				.BorderBackgroundColor(SFPTheme::Background)
-				.Padding(1.0f)
-				[
-					SAssignNew(GraphPanel, SSFPGraphPanel)
-					.OnNodeCompletionChanged(this, &SSFPPlannerWindow::HandleNodeCompletionChanged)
-				]
-			]
-		];
+    return SNew(SBorder).BorderImage(SFPPlannerStyle::Card()).BorderBackgroundColor(SFPTheme::Panel).Padding(12)
+    [ SNew(SVerticalBox)
+      + SVerticalBox::Slot().AutoHeight().Padding(2,0,2,10)
+      [ SNew(SHorizontalBox)
+        + SHorizontalBox::Slot().FillWidth(1)
+        [ SNew(SVerticalBox)
+          + SVerticalBox::Slot().AutoHeight()
+          [ SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).Text(SFPLocalization::Text(TEXT("PRODUKTIONSGRAPH")))
+            .Font(FCoreStyle::GetDefaultFontStyle(TEXT("Bold"),16)) ]
+          + SVerticalBox::Slot().AutoHeight().Padding(0,4)
+          [ SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).AutoWrapText(true).ColorAndOpacity(SFPTheme::MutedText)
+            .Text(SFPLocalization::Text(SFPLocalization::Select(TEXT("Links nach rechts · Klick: Rezept · Ziehen: verschieben · Mausrad: Zoom"),
+                TEXT("Left to right · Click: recipe · Drag: move · Wheel: zoom")))) ]
+        ]
+        + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(12,0)
+        [ SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).Text(this,&SSFPPlannerWindow::GetGraphProgressText).ColorAndOpacity(SFPTheme::Cyan) ]
+      ]
+      + SVerticalBox::Slot().AutoHeight().Padding(0,0,0,10)
+      [ SNew(SWrapBox).UseAllottedSize(true).InnerSlotPadding(FVector2D(8,6))
+        + SWrapBox::Slot()
+        [ SNew(SButton).ButtonStyle(&SFPPlannerStyle::Button()).Text(SFPLocalization::Text(TEXT("AUTOMATISCH ANORDNEN")))
+          .OnClicked(this,&SSFPPlannerWindow::HandleAutoArrangeGraph) ]
+        + SWrapBox::Slot()
+        [ SNew(SButton).ButtonStyle(&SFPPlannerStyle::Button())
+          .Text_Lambda([this]() { return SFPLocalization::Text(GraphPanel.IsValid() && GraphPanel->IsSpaciousLayout()
+            ? SFPLocalization::Select(TEXT("ABSTAND: GROSSZÜGIG"),TEXT("SPACING: OPEN"))
+            : SFPLocalization::Select(TEXT("ABSTAND: STANDARD"),TEXT("SPACING: STANDARD"))); })
+          .ToolTipText(SFPLocalization::Text(SFPLocalization::Select(TEXT("Mehr Platz in der Höhe. Die Produktionsrichtung bleibt links nach rechts. Ordnet verschobene Karten neu an."),
+            TEXT("More vertical space. Production still flows left to right. Rearranges manually moved cards."))))
+          .OnClicked_Lambda([this]() { if(GraphPanel.IsValid()) GraphPanel->ToggleSpaciousLayout(); return FReply::Handled(); }) ]
+        + SWrapBox::Slot()
+        [ SNew(SButton).ButtonStyle(&SFPPlannerStyle::PrimaryButton())
+          .Text(SFPLocalization::Text(SFPLocalization::Select(TEXT("LESBAR"),TEXT("READABLE"))))
+          .OnClicked_Lambda([this]() { if(GraphPanel.IsValid()) GraphPanel->ResetView(); return FReply::Handled(); }) ]
+        + SWrapBox::Slot()
+        [ SNew(SButton).ButtonStyle(&SFPPlannerStyle::Button()).Text(SFPLocalization::Text(TEXT("FIT GRAPH")))
+          .OnClicked(this,&SSFPPlannerWindow::HandleResetGraph) ]
+      ]
+      + SVerticalBox::Slot().FillHeight(1)
+      [ SNew(SBorder).BorderImage(SFPPlannerStyle::Card()).BorderBackgroundColor(SFPTheme::Background).Padding(1)
+        [ SAssignNew(GraphPanel, SSFPGraphPanel).ViewUserKey(LocalViewUserKey())
+          .OnNodeCompletionChanged(this,&SSFPPlannerWindow::HandleNodeCompletionChanged)
+          .OnByproductActivated(this,&SSFPPlannerWindow::OpenGraphByproductSuggestions)
+          .OnRecipeActivated(this,&SSFPPlannerWindow::OpenGraphRecipes) ] ]
+    ];
 }
 
 void SSFPPlannerWindow::RefreshProducts()
@@ -1658,7 +1686,7 @@ void SSFPPlannerWindow::RefreshProducts()
 
 void SSFPPlannerWindow::RefreshTransportChoices(
 	const FString& PreferredConveyorPath,
-	const FString& PreferredLiftPath)
+	const FString& PreferredLiftPath, const FString& PreferredPipePath)
 {
 	const FString ConveyorPath = !PreferredConveyorPath.IsEmpty()
 		? PreferredConveyorPath
@@ -1667,6 +1695,13 @@ void SSFPPlannerWindow::RefreshTransportChoices(
 		? PreferredLiftPath
 		: (SelectedConveyorLift.IsValid() ? SelectedConveyorLift->Tier.ClassPath : FString());
 
+    const FString PipePath = !PreferredPipePath.IsEmpty() ? PreferredPipePath
+        : (SelectedPipeline.IsValid() ? SelectedPipeline->Tier.ClassPath : FString());
+    PipelineChoices.Reset(); SelectedPipeline.Reset();
+    auto AutoPipe = MakeShared<FSFPTransportChoice>();
+    AutoPipe->Tier.Kind = TEXT("pipe"); AutoPipe->Tier.bAvailable = true;
+    AutoPipe->Tier.DisplayName = TEXT("Automatisch");
+    PipelineChoices.Add(AutoPipe);
 	ConveyorChoices.Reset();
 	ConveyorLiftChoices.Reset();
 	SelectedConveyor.Reset();
@@ -1678,13 +1713,19 @@ void SSFPPlannerWindow::RefreshTransportChoices(
 
 	for (const FSFPTransportTier& Tier : Solver->GetTransportTiers())
 	{
-		if ((Tier.Kind != TEXT("belt") && Tier.Kind != TEXT("lift"))
+		if ((Tier.Kind != TEXT("belt") && Tier.Kind != TEXT("lift") && Tier.Kind != TEXT("pipe"))
 			|| (bOnlyAvailable && !Tier.bAvailable))
 		{
 			continue;
 		}
 		TSharedPtr<FSFPTransportChoice> Choice = MakeShared<FSFPTransportChoice>();
-		Choice->Tier = Tier;
+        Choice->Tier = Tier;
+        if (Tier.Kind == TEXT("pipe"))
+        {
+            PipelineChoices.Add(Choice);
+            if (Tier.ClassPath == PipePath) SelectedPipeline = Choice;
+            continue;
+        }
 		TArray<TSharedPtr<FSFPTransportChoice>>& Choices = Tier.Kind == TEXT("belt")
 			? ConveyorChoices
 			: ConveyorLiftChoices;
@@ -1728,6 +1769,12 @@ void SSFPPlannerWindow::RefreshTransportChoices(
 		SelectedConveyorLift = ChooseDefault(ConveyorLiftChoices);
 	}
 
+    if (!SelectedPipeline.IsValid()) SelectedPipeline = AutoPipe;
+    if (PipelineCombo.IsValid())
+    {
+        PipelineCombo->RefreshOptions();
+        PipelineCombo->SetSelectedItem(SelectedPipeline);
+    }
 	if (ConveyorCombo.IsValid())
 	{
 		ConveyorCombo->RefreshOptions();
@@ -1855,6 +1902,7 @@ void SSFPPlannerWindow::HandleOnlyAvailableChanged(const ECheckBoxState NewState
 	RefreshProducts();
 	RefreshTransportChoices();
 	RefreshPowerChoices(PreviousGeneratorPath, PreviousFuelPath);
+    RefreshPowerSupplyRows();
 	StatusText = TEXT("Freischaltungsfilter geändert – Plan neu berechnen");
 }
 
@@ -1923,6 +1971,16 @@ void SSFPPlannerWindow::HandlePowerFuelSelected(
 TSharedRef<SWidget> SSFPPlannerWindow::HandleGenerateTransportWidget(
 	TSharedPtr<FSFPTransportChoice> Choice)
 {
+    if (Choice.IsValid() && Choice->Tier.Kind == TEXT("pipe"))
+    {
+        const FString PipeLabel = Choice->Tier.ClassPath.IsEmpty()
+            ? SFPLocalization::Select(TEXT("Automatisch"), TEXT("Automatic"))
+            : FString::Printf(TEXT("%s · %s m³/min%s"),
+                *SFPLocalization::Translate(Choice->Tier.DisplayName),
+                *FSFPNumberFormatting::Decimal(Choice->Tier.CapacityPerMinute, 0),
+                Choice->Tier.bAvailable ? TEXT("") : *SFPLocalization::Select(TEXT(" · GESPERRT"), TEXT(" · LOCKED")));
+        return SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).Text(SFPLocalization::Text(PipeLabel));
+    }
 	const FString Label = Choice.IsValid()
 		? FString::Printf(
 			TEXT("%s  ·  %s/min%s"),
@@ -1930,7 +1988,7 @@ TSharedRef<SWidget> SSFPPlannerWindow::HandleGenerateTransportWidget(
 			*FSFPNumberFormatting::Decimal(Choice->Tier.CapacityPerMinute, 0),
 			Choice->Tier.bAvailable ? TEXT("") : TEXT("  ·  GESPERRT"))
 		: TEXT("Keine Transportstufe geladen");
-	return SNew(STextBlock)
+	return SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 		.Text(SFPLocalization::Text(Label))
 		.ColorAndOpacity(Choice.IsValid() && Choice->Tier.bAvailable ? SFPTheme::Text : SFPTheme::MutedText);
 }
@@ -1955,7 +2013,7 @@ TSharedRef<SWidget> SSFPPlannerWindow::HandleGeneratePowerGeneratorWidget(
 				*Configuration,
 				Choice->bAvailable ? TEXT("") : TEXT(" · GESPERRT"));
 	}
-	return SNew(STextBlock)
+	return SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 		.Text(SFPLocalization::Text(Label))
 		.ColorAndOpacity(Choice.IsValid() && Choice->bAvailable ? SFPTheme::Text : SFPTheme::MutedText);
 }
@@ -1989,7 +2047,7 @@ TSharedRef<SWidget> SSFPPlannerWindow::HandleGeneratePowerFuelWidget(
 				Choice->bAvailable ? TEXT("") : TEXT(" · GESPERRT"));
 		}
 	}
-	return SNew(STextBlock)
+	return SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 		.Text(SFPLocalization::Text(Label))
 		.ColorAndOpacity(Choice.IsValid() && Choice->bAvailable ? SFPTheme::Text : SFPTheme::MutedText);
 }
@@ -2014,11 +2072,11 @@ TSharedRef<ITableRow> SSFPPlannerWindow::HandleGenerateProductRow(
 	const FString Label = Product.IsValid()
 		? FString::Printf(TEXT("%s  [%s]"), *Product->DisplayName, *Product->SourceMount)
 		: TEXT("Ungültiges Produkt");
-	return SNew(STableRow<TSharedPtr<FSFPProductOption>>, OwnerTable)
+	return SNew(STableRow<TSharedPtr<FSFPProductOption>>, OwnerTable).Style(&SFPPlannerStyle::Row())
 	[
-		SNew(STextBlock)
+		SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 		.Text(SFPLocalization::Text(Label))
-		.ToolTipText(Product.IsValid() ? FText::FromString(Product->ClassPath) : FText::GetEmpty())
+		.ToolTipText(Product.IsValid() ? SFPLocalization::Text(Product->ClassPath) : FText::GetEmpty())
 	];
 }
 
@@ -2095,7 +2153,7 @@ TSharedRef<ITableRow> SSFPPlannerWindow::HandleGenerateTargetRow(
 	TSharedPtr<FSFPSelectedTarget> Target,
 	const TSharedRef<STableViewBase>& OwnerTable)
 {
-	return SNew(STableRow<TSharedPtr<FSFPSelectedTarget>>, OwnerTable)
+	return SNew(STableRow<TSharedPtr<FSFPSelectedTarget>>, OwnerTable).Style(&SFPPlannerStyle::Row())
 	[
 		SNew(SHorizontalBox)
 		+ SHorizontalBox::Slot()
@@ -2103,12 +2161,12 @@ TSharedRef<ITableRow> SSFPPlannerWindow::HandleGenerateTargetRow(
 		.VAlign(VAlign_Center)
 		.Padding(3.0f, 2.0f, 6.0f, 2.0f)
 		[
-			SNew(STextBlock)
+			SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 				.Text(Target.IsValid() && Target->Product.IsValid()
-					? FText::FromString(Target->Product->DisplayName)
+					? FText::FromString(SFPLocalization::GameName(Target->Product->ClassPath, Target->Product->DisplayName))
 					: SFPLocalization::Text(TEXT("Ungültiges Ziel")))
 				.ToolTipText(Target.IsValid() && Target->Product.IsValid()
-					? FText::FromString(Target->Product->ClassPath)
+					? SFPLocalization::Text(Target->Product->ClassPath)
 					: FText::GetEmpty())
 		]
 		+ SHorizontalBox::Slot()
@@ -2116,7 +2174,7 @@ TSharedRef<ITableRow> SSFPPlannerWindow::HandleGenerateTargetRow(
 		.VAlign(VAlign_Center)
 		.Padding(0.0f, 2.0f, 6.0f, 2.0f)
 		[
-			SNew(SNumericEntryBox<double>)
+			SNew(SNumericEntryBox<double>).EditableTextBoxStyle(&SFPPlannerStyle::Input())
 				.AllowSpin(true)
 				.MinValue(0.0)
 				.MaxValue(1000000.0)
@@ -2137,16 +2195,16 @@ TSharedRef<ITableRow> SSFPPlannerWindow::HandleGenerateTargetRow(
 				})
 		]
         + SHorizontalBox::Slot().AutoWidth().Padding(3, 2)
-        [ SNew(SCheckBox)
+        [ SNew(SCheckBox).Style(&SFPPlannerStyle::Check())
           .Visibility_Lambda([this]() { return bInputPlanning ? EVisibility::Visible : EVisibility::Collapsed; })
           .IsChecked_Lambda([Target]() { return Target->bFixed ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
           .OnCheckStateChanged_Lambda([this, Target](ECheckBoxState State) { Target->bFixed = State == ECheckBoxState::Checked; StatusText = TEXT("Zielmenge geändert — Plan neu berechnen"); })
-          [ SNew(STextBlock).Text_Lambda([Target]() { return SFPLocalization::Text(Target->bFixed ? TEXT("Fest") : TEXT("Frei")); }) ] ]
+          [ SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).Text_Lambda([Target]() { return SFPLocalization::Text(Target->bFixed ? TEXT("Fest") : TEXT("Frei")); }) ] ]
 		+ SHorizontalBox::Slot()
 		.FillWidth(0.15f)
 		.VAlign(VAlign_Center)
 		[
-			SNew(SButton)
+			SNew(SButton).ButtonStyle(&SFPPlannerStyle::Button())
 				.Text(SFPLocalization::Text(TEXT("ENTFERNEN")))
 				.OnClicked(this, &SSFPPlannerWindow::HandleRemoveTarget, Target)
 		]
@@ -2278,6 +2336,7 @@ bool SSFPPlannerWindow::AreMaximumPowerResourceSettingsPrepared(
 
 FReply SSFPPlannerWindow::HandleCalculatePower()
 {
+    if (bPowerFromInputs) return HandleCalculatePowerFromInputs();
 	PowerCalculationError.Reset();
 	if (!Solver.IsValid())
 	{
@@ -2315,6 +2374,7 @@ FReply SSFPPlannerWindow::HandleCalculatePower()
 	Request.EstimatedConnectionLengthMeters = EstimatedConnectionLengthMeters;
 	Request.SelectedConveyorClassPath = SelectedConveyor->Tier.ClassPath;
 	Request.SelectedConveyorLiftClassPath = SelectedConveyorLift->Tier.ClassPath;
+        Request.SelectedPipelineClassPath = SelectedPipeline.IsValid() ? SelectedPipeline->Tier.ClassPath : FString();
 
 	const double SolveStartTime = FPlatformTime::Seconds();
 	const TSharedPtr<FSFPPlanResult> PreviousPlan = CurrentPlan;
@@ -2341,7 +2401,9 @@ FReply SSFPPlannerWindow::HandleCalculatePower()
 
 	CarryForwardNodeCompletion(bCarryCurrentPlanProgress ? PreviousPlan.Get() : nullptr, *Plan);
 	if (MachineGuidanceState == 1) MachineGuidanceState = 2;
+	bPowerInputsDirty = false;
 	CurrentPlan = Plan;
+	FSFPBuildChecklist::Attach(PlayerController.Get(), CurrentPlan);
 	bCarryCurrentPlanProgress = true;
 	bSharedPlanContentDirty = bSharedPlanMode && !ActiveSharedPlanFileName.IsEmpty();
 	SelectedTargets.Reset();
@@ -2356,7 +2418,7 @@ FReply SSFPPlannerWindow::HandleCalculatePower()
 	}
 	if (GraphPanel.IsValid())
 	{
-		GraphPanel->SetPlan(Plan);
+		SetGraphPlan(Plan);
 	}
 	RefreshRecipeChoices(Plan);
 	RefreshInputBudgets(Plan, true);
@@ -2446,6 +2508,7 @@ FReply SSFPPlannerWindow::HandleCalculateMaximumPower()
 		Request.EstimatedConnectionLengthMeters = EstimatedConnectionLengthMeters;
 		Request.SelectedConveyorClassPath = SelectedConveyor->Tier.ClassPath;
 		Request.SelectedConveyorLiftClassPath = SelectedConveyorLift->Tier.ClassPath;
+        Request.SelectedPipelineClassPath = SelectedPipeline.IsValid() ? SelectedPipeline->Tier.ClassPath : FString();
 		return Request;
 	};
 	auto SolveProbe = [this, &BuildRequest](
@@ -3046,7 +3109,9 @@ FReply SSFPPlannerWindow::HandleCalculateMaximumPower()
 
 	const TSharedPtr<FSFPPlanResult> PreviousPlan = CurrentPlan;
 	CarryForwardNodeCompletion(bCarryCurrentPlanProgress ? PreviousPlan.Get() : nullptr, *BestFeasiblePlan);
+	bPowerInputsDirty = false;
 	CurrentPlan = BestFeasiblePlan;
+	FSFPBuildChecklist::Attach(PlayerController.Get(), CurrentPlan);
 	bCarryCurrentPlanProgress = true;
 	bSharedPlanContentDirty = bSharedPlanMode && !ActiveSharedPlanFileName.IsEmpty();
 	bUseCurrentFactoryPowerDemand = false;
@@ -3055,7 +3120,7 @@ FReply SSFPPlannerWindow::HandleCalculateMaximumPower()
 	SelectedProduct.Reset();
 	if (TargetList.IsValid()) TargetList->RequestListRefresh();
 	if (ProductList.IsValid()) ProductList->ClearSelection();
-	if (GraphPanel.IsValid()) GraphPanel->SetPlan(BestFeasiblePlan);
+	if (GraphPanel.IsValid()) SetGraphPlan(BestFeasiblePlan);
 	RefreshRecipeChoices(BestFeasiblePlan);
 	RefreshInputBudgets(BestFeasiblePlan, true);
 	CaptureInputBudgetsToPlan();
@@ -3129,7 +3194,7 @@ void SSFPPlannerWindow::CalculateForTargets(
 		TMap<FString, double>(),
 		true,
 		MachineSettingsOverrides,
-		BuildEffectiveResourceSourceMixes()));
+		BuildEffectiveResourceSourceMixes(), SelectedPipeline.IsValid() ? SelectedPipeline->Tier.ClassPath : FString()));
 	const double SolveMilliseconds = (FPlatformTime::Seconds() - SolveStartTime) * 1000.0;
 	if (!Plan->bSuccess)
 	{
@@ -3160,10 +3225,11 @@ void SSFPPlannerWindow::CalculateForTargets(
 	CaptureInputPlanning(*Plan);
 	if (GraphPanel.IsValid())
 	{
-		GraphPanel->SetPlan(Plan);
+		SetGraphPlan(Plan);
 	}
 	if (MachineGuidanceState == 1) MachineGuidanceState = 2;
 	CurrentPlan = Plan;
+	FSFPBuildChecklist::Attach(PlayerController.Get(), CurrentPlan);
 	LastFactoryPowerDemandMW = FMath::Max(0.0, Plan->TotalBasePowerMW);
 	bCarryCurrentPlanProgress = true;
 	bSharedPlanContentDirty = bSharedPlanMode && !ActiveSharedPlanFileName.IsEmpty();
@@ -3236,9 +3302,9 @@ void SSFPPlannerWindow::RefreshRecipeChoices(const TSharedPtr<FSFPPlanResult>& P
             if (bInputPlanning) Row->Options.RemoveAll([this](const TSharedPtr<FSFPRecipeOption>& O) {
                 return O.IsValid() && SelectedSupplies.ContainsByPredicate([&](const TSharedPtr<FSFPPlanSupply>& S) { return S->ItemClassPath == O->SourceItemClassPath; });
             });
-			if (Row->Options.IsEmpty()
-				|| (Row->Options.Num() == 1 && !EndProductPaths.Contains(Row->ItemClassPath)
-					&& Row->Options[0]->Category != TEXT("Direktabbau / Förderung")))
+			// Machine settings also consume these rows. A single recipe still needs
+			// clock, production boost and fuel controls, including intermediate products.
+			if (Row->Options.IsEmpty())
 			{
 				continue;
 			}
@@ -3277,6 +3343,42 @@ void SSFPPlannerWindow::RefreshRecipeChoices(const TSharedPtr<FSFPPlanResult>& P
 			}
 			RecipeChoiceRows.Add(MoveTemp(Row));
 		}
+
+        // Keep extraction controls reachable when all sources are occupied or
+        // limited to zero. Such a plan has a Source node but no miner Machine.
+        // Do this after machines so an existing producer always wins.
+        for (const FSFPPlanNode& Node : Plan->Nodes)
+        {
+            if (!RelevantNodes.Contains(Node.Id) || Node.Type != ESFPPlanNodeType::Source)
+                continue;
+            for (const FSFPPlanEdge& Edge : Plan->Edges)
+            {
+                if (Edge.SourceNodeId != Node.Id || Edge.RatePerMinute <= KINDA_SMALL_NUMBER
+                    || Edge.ItemClassPath.IsEmpty() || SeenItems.Contains(Edge.ItemClassPath)) continue;
+                // Delivered inputs intentionally bypass upstream extraction.
+                if (bInputPlanning && SelectedSupplies.ContainsByPredicate(
+                    [&Edge](const TSharedPtr<FSFPPlanSupply>& Supply) {
+                        return Supply.IsValid() && Supply->ItemClassPath == Edge.ItemClassPath;
+                    })) continue;
+                TSharedPtr<FSFPRecipeChoiceRow> Row = MakeShared<FSFPRecipeChoiceRow>();
+                Row->PlanNodeId = Node.Id;
+                Row->ItemClassPath = Edge.ItemClassPath;
+                Row->ItemName = Edge.ItemName;
+                Solver->GetRecipeOptionsForItemPath(Row->ItemClassPath, bOnlyAvailable, Row->Options);
+                Row->Options.RemoveAll([](const TSharedPtr<FSFPRecipeOption>& Option) {
+                    return !Option.IsValid() || Option->Category != TEXT("Direktabbau / Förderung");
+                });
+                if (Row->Options.IsEmpty()) continue;
+                const FString Preferred = RecipeOverrides.FindRef(Row->ItemClassPath);
+                const TSharedPtr<FSFPRecipeOption>* Match = Row->Options.FindByPredicate(
+                    [&Preferred](const TSharedPtr<FSFPRecipeOption>& Option) {
+                        return Option->RecipeClassPath == Preferred;
+                    });
+                Row->Selected = Match ? *Match : Row->Options[0];
+                SeenItems.Add(Row->ItemClassPath);
+                RecipeChoiceRows.Add(MoveTemp(Row));
+            }
+        }
 
 		// A separately processed material and its one-use raw extraction are one
 		// user decision. Keep both solver overrides independent, but render the raw
@@ -3351,6 +3453,27 @@ void SSFPPlannerWindow::RefreshMachineSettings()
 		return;
 	}
 	MachineSettingsBox->ClearChildren();
+	MachineSettingsBox->AddSlot().AutoHeight().Padding(0, 2, 0, 8)
+	[
+		SNew(SCheckBox).Style(&SFPPlannerStyle::Check())
+		.IsChecked_Lambda([this]()
+		{
+			const FSFPMachinePlanSettings* Defaults = MachineSettingsOverrides.Find(FSFPMachinePlanSettings::DefaultsKey());
+			return Defaults && Defaults->bAutoOverclock ? ECheckBoxState::Checked : ECheckBoxState::Unchecked;
+		})
+		.OnCheckStateChanged_Lambda([this](ECheckBoxState State)
+		{
+			MachineSettingsOverrides.FindOrAdd(FSFPMachinePlanSettings::DefaultsKey()).bAutoOverclock = State == ECheckBoxState::Checked;
+			MachineGuidanceState = 1;
+			bCarryCurrentPlanProgress = false;
+			StatusText = TEXT("Taktung geändert – bitte Produktionsplan neu berechnen.");
+		})
+		.ToolTipText(SFPLocalization::Text(TEXT("Verwendet das erkannte Taktmaximum der Maschine. Manuell gesetzte Takte haben Vorrang. Benötigt Übertaktung und gegebenenfalls mehr Strom.")))
+		[
+			SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).AutoWrapText(true)
+			.Text(SFPLocalization::Text(TEXT("Weniger Maschinen durch Übertakten")))
+		]
+	];
 	TArray<TSharedPtr<FSFPRecipeChoiceRow>> AllRecipeRows = RecipeChoiceRows;
 	for (const TSharedPtr<FSFPRecipeChoiceRow>& Row : RecipeChoiceRows)
 	{
@@ -3392,9 +3515,14 @@ void SSFPPlannerWindow::RefreshMachineSettings()
 	TArray<FString> GroupKeys;
 	Groups.GetKeys(GroupKeys);
 	GroupKeys.Sort();
+	int32 VisibleMachineGroups=0;
 	for (const FString& Key : GroupKeys)
 	{
 		const TArray<TSharedPtr<FSFPRecipeChoiceRow>> Rows = Groups[Key];
+        if (!MachineSettingsSearch.IsEmpty() && !Key.Contains(MachineSettingsSearch,ESearchCase::IgnoreCase)
+            && !Rows.ContainsByPredicate([this](const TSharedPtr<FSFPRecipeChoiceRow>& Row)
+            { return Row.IsValid() && Row->Selected.IsValid() && (Row->Selected->DisplayName+Row->Selected->RecipeClassPath).Contains(MachineSettingsSearch,ESearchCase::IgnoreCase); })) continue;
+        ++VisibleMachineGroups;
 		auto Values = MakeShared<TArray<TSharedPtr<FString>>>();
 		for (const FString& Name : Names[Key])
 		{
@@ -3402,17 +3530,17 @@ void SSFPPlannerWindow::RefreshMachineSettings()
 		}
 		MachineSettingsBox->AddSlot().AutoHeight().Padding(0, 2)
 		[
-			SNew(STextBlock)
+			SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 			.Text(SFPLocalization::Text(TEXT("Maschinenvariante")))
 		];
 		MachineSettingsBox->AddSlot().AutoHeight().Padding(0, 0, 0, 7)
 		[
-			SNew(SComboBox<TSharedPtr<FString>>)
+			SNew(SComboBox<TSharedPtr<FString>>).ComboBoxStyle(&SFPPlannerStyle::Combo())
 			.OptionsSource(&Values.Get())
 			.MaxListHeight(260)
 			.OnGenerateWidget_Lambda([](TSharedPtr<FString> Value)
 			{
-				return StaticCastSharedRef<SWidget>(SNew(STextBlock).Text(Value.IsValid()
+				return StaticCastSharedRef<SWidget>(SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).Text(Value.IsValid()
 					? SFPLocalization::Text(*Value)
 					: FText::GetEmpty()));
 			})
@@ -3445,7 +3573,7 @@ void SSFPPlannerWindow::RefreshMachineSettings()
 				RefreshMachineSettings();
 			})
 			[
-				SNew(STextBlock).Text_Lambda([Rows]()
+				SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).Text_Lambda([Rows]()
 				{
 					if (Rows.IsEmpty() || !Rows[0].IsValid() || !Rows[0]->Selected.IsValid()) return FText::GetEmpty();
 					const FString Machine = Rows[0]->Selected->MachineName;
@@ -3475,13 +3603,9 @@ void SSFPPlannerWindow::RefreshMachineSettings()
 		{
 			continue;
 		}
-		const bool bHasOperatingControls = Option->MachineConfig.bCanChangePotential
-			|| Option->MachineConfig.bCanChangeProductionBoost
-			|| Option->bFuelPowered;
-		if (!bHasOperatingControls)
-		{
-			continue;
-		}
+		if (!MachineSettingsSearch.IsEmpty()
+            && !(Option->MachineName+TEXT(" ")+Option->DisplayName+TEXT(" ")+Option->RecipeClassPath).Contains(MachineSettingsSearch,ESearchCase::IgnoreCase)) continue;
+		// Every selected production variant can now use a manual output multiplier.
 		SeenRecipePaths.Add(Option->RecipeClassPath);
 		OperatingOptions.Add(Option);
 	}
@@ -3495,14 +3619,14 @@ void SSFPPlannerWindow::RefreshMachineSettings()
 			: MachineOrder < 0;
 	});
 
-	if (OperatingOptions.IsEmpty() && Groups.IsEmpty())
+	if (OperatingOptions.IsEmpty() && VisibleMachineGroups==0)
 	{
 		MachineSettingsBox->AddSlot().AutoHeight()
 		[
-			SNew(STextBlock)
+			SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 			.AutoWrapText(true)
 			.Text(SFPLocalization::Text(
-				TEXT("Nach der Berechnung erscheinen hier Maschinenvarianten, Taktung und Produktionsverstärkung des Plans.")))
+				TEXT("Keine passenden Einträge. Suchtext leeren oder den Plan neu berechnen; angezeigt werden nur Rezepte des aktuellen Plans.")))
 		];
 		return;
 	}
@@ -3517,45 +3641,101 @@ void SSFPPlannerWindow::RefreshMachineSettings()
 			Settings.ClockPercent = 100.0;
 		}
 
-		MachineSettingsBox->AddSlot().AutoHeight().Padding(0, 8, 0, 2)
-		[
-			SNew(STextBlock)
-			.Text(FText::FromString(FString::Printf(TEXT("%s · %s"), *Option->MachineName, *Option->DisplayName)))
-			.Font(FCoreStyle::GetDefaultFontStyle(TEXT("Bold"), 10))
-		];
+
+        FString MachineCardSummary=Option->MachineName+TEXT(" · ")+Option->DisplayName;
+        if(CurrentPlan.IsValid())
+            if(const auto* Node=CurrentPlan->Nodes.FindByPredicate([&](const FSFPPlanNode& N){return N.RecipeClassPath==SettingsKey;}))
+                MachineCardSummary+=FString::Printf(TEXT("\n%s · x%s"),*BuildClockingBreakdown(*Node),*FSFPNumberFormatting::Decimal(Node->ProductionBoost,3));
+        auto Card=SNew(SVerticalBox);
+        MachineSettingsBox->AddSlot().AutoHeight().Padding(0,4)
+        [ SNew(SButton).ButtonStyle(&SFPPlannerStyle::Button())
+          .OnClicked_Lambda([this,SettingsKey](){
+            if(ExpandedMachineSettings.Contains(SettingsKey)) ExpandedMachineSettings.Remove(SettingsKey); else ExpandedMachineSettings.Add(SettingsKey);
+            return FReply::Handled();})
+          [ SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).AutoWrapText(true)
+            .Text_Lambda([this,SettingsKey,MachineCardSummary](){
+                FString Summary=MachineCardSummary;
+                if(HasPendingCalculation()) Summary+=SFPLocalization::Select(TEXT(" · neu berechnen"),TEXT(" · recalculate"));
+                return SFPLocalization::Text(FString(ExpandedMachineSettings.Contains(SettingsKey)?TEXT("− "):TEXT("+ "))+Summary);
+            }) ] ];
+        MachineSettingsBox->AddSlot().AutoHeight()
+        [ SNew(SBox).Visibility_Lambda([this,SettingsKey](){return ExpandedMachineSettings.Contains(SettingsKey)?EVisibility::Visible:EVisibility::Collapsed;}) [Card] ];
 
 		if (Option->MachineConfig.bCanChangePotential)
 		{
+			Card->AddSlot().AutoHeight().Padding(0, 2)
+			[
+				SNew(SCheckBox).Style(&SFPPlannerStyle::Check())
+				.ToolTipText(SFPLocalization::Text(TEXT("Verteilt den benötigten Takt gleichmäßig auf die berechnete Maschinenanzahl. Das Taktlimit bleibt bestehen; Beispiel: 340% auf zwei Maschinen ergibt je 170%.")))
+				.IsChecked_Lambda([this, SettingsKey]()
+				{
+					const auto* Current = MachineSettingsOverrides.Find(SettingsKey);
+					return Current && Current->bBalanceClocks ? ECheckBoxState::Checked : ECheckBoxState::Unchecked;
+				})
+				.OnCheckStateChanged_Lambda([this, SettingsKey](ECheckBoxState State)
+				{
+					MachineSettingsOverrides.FindOrAdd(SettingsKey).bBalanceClocks = State == ECheckBoxState::Checked;
+					MachineGuidanceState = 1;
+					bCarryCurrentPlanProgress = false;
+					StatusText = TEXT("Maschineneinstellung geändert – bitte neu berechnen.");
+				})
+				[ SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).Text(SFPLocalization::Text(TEXT("Takt gleichmäßig verteilen"))) ]
+			];
+
+			Card->AddSlot().AutoHeight().Padding(0, 1)
+			[
+				SNew(SCheckBox).Style(&SFPPlannerStyle::Check())
+				.IsChecked_Lambda([this, SettingsKey]()
+				{
+					const FSFPMachinePlanSettings* Current = MachineSettingsOverrides.Find(SettingsKey);
+					return Current && (Current->bManualClock || FMath::Abs(Current->ClockPercent - 100.0) > 1e-9)
+						? ECheckBoxState::Checked : ECheckBoxState::Unchecked;
+				})
+				.OnCheckStateChanged_Lambda([this, SettingsKey](ECheckBoxState State)
+				{
+					FSFPMachinePlanSettings& Current = MachineSettingsOverrides.FindOrAdd(SettingsKey);
+					Current.bManualClock = State == ECheckBoxState::Checked;
+					if (!Current.bManualClock) Current.ClockPercent = 100.0;
+					MachineGuidanceState = 1;
+					bCarryCurrentPlanProgress = false;
+					StatusText = TEXT("Taktung geändert – bitte Produktionsplan neu berechnen.");
+				})
+				[ SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).Text(SFPLocalization::Text(TEXT("Manuellen Takt verwenden"))) ]
+			];
 			const double MinClockPercent = FMath::Max(0.1, Option->MachineConfig.MinPotential * 100.0);
 			const TOptional<double> MaxClockPercent = Option->MachineConfig.bRuntimeMaxPotentialKnown
 				? TOptional<double>(Option->MachineConfig.MaxPotential * 100.0)
 				: TOptional<double>();
-			MachineSettingsBox->AddSlot().AutoHeight().Padding(0, 1)
+			Card->AddSlot().AutoHeight().Padding(0, 1)
 			[
 				SNew(SHorizontalBox)
 				+ SHorizontalBox::Slot().FillWidth(0.48f).VAlign(VAlign_Center)
 				[
-					SNew(STextBlock)
+					SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 					.Text(SFPLocalization::Text(TEXT("Takt (%)")))
-					.ToolTipText(SFPLocalization::Text(TEXT("Der Solver füllt Maschinen bis zu diesem Takt und untertaktet nur die letzte Maschine passend zum Bedarf.")))
+					.ToolTipText(SFPLocalization::Text(TEXT("Obergrenze pro Maschine. Ohne Ausgleich wird nur die letzte Maschine untertaktet; mit Ausgleich erhalten alle Maschinen denselben Takt.")))
 				]
 				+ SHorizontalBox::Slot().FillWidth(0.52f)
 				[
-					SNew(SNumericEntryBox<double>)
+					SNew(SNumericEntryBox<double>).EditableTextBoxStyle(&SFPPlannerStyle::Input())
 					.AllowSpin(true)
 					.MinValue(MinClockPercent)
 					.MaxValue(MaxClockPercent)
 					.MinSliderValue(MinClockPercent)
 					.MaxSliderValue(MaxClockPercent)
-					.Value_Lambda([this, SettingsKey]() -> TOptional<double>
+					.Value_Lambda([this, SettingsKey, MaxClockPercent]() -> TOptional<double>
 					{
 						const FSFPMachinePlanSettings* Current = MachineSettingsOverrides.Find(SettingsKey);
-						return Current != nullptr ? TOptional<double>(Current->ClockPercent) : TOptional<double>(100.0);
+						const FSFPMachinePlanSettings* Defaults = MachineSettingsOverrides.Find(FSFPMachinePlanSettings::DefaultsKey());
+						if (Defaults && Defaults->bAutoOverclock && MaxClockPercent.IsSet()
+							&& (!Current || (!Current->bManualClock && FMath::Abs(Current->ClockPercent - 100.0) < 1e-9))) return MaxClockPercent;
+						return TOptional<double>(Current ? Current->ClockPercent : 100.0);
 					})
 					.OnValueChanged_Lambda([this, SettingsKey, MinClockPercent, MaxClockPercent](const double NewValue)
 					{
 						if (!FMath::IsFinite(NewValue)) return;
 						FSFPMachinePlanSettings& Current = MachineSettingsOverrides.FindOrAdd(SettingsKey);
+						Current.bManualClock = true;
 						Current.ClockPercent = FMath::Max(MinClockPercent, NewValue);
 						if (MaxClockPercent.IsSet()) Current.ClockPercent = FMath::Min(Current.ClockPercent, MaxClockPercent.GetValue());
 						MachineGuidanceState = 1;
@@ -3566,24 +3746,96 @@ void SSFPPlannerWindow::RefreshMachineSettings()
 			];
 		}
 
+
+        auto Advanced=SNew(SVerticalBox);
+        Card->AddSlot().AutoHeight().Padding(0,3)
+        [ SNew(SButton).ButtonStyle(&SFPPlannerStyle::Button())
+          .Text(SFPLocalization::Text(SFPLocalization::Select(TEXT("Erweitert: Mod-Multiplikator"),TEXT("Advanced: mod multiplier"))))
+          .OnClicked_Lambda([this,SettingsKey](){
+            if(ExpandedAdvancedSettings.Contains(SettingsKey)) ExpandedAdvancedSettings.Remove(SettingsKey); else ExpandedAdvancedSettings.Add(SettingsKey);
+            return FReply::Handled();}) ];
+        Card->AddSlot().AutoHeight()
+        [ SNew(SBox).Visibility_Lambda([this,SettingsKey](){return ExpandedAdvancedSettings.Contains(SettingsKey)?EVisibility::Visible:EVisibility::Collapsed;}) [Advanced] ];
+
+		Advanced->AddSlot().AutoHeight().Padding(0, 3)
+		[
+			SNew(SCheckBox).Style(&SFPPlannerStyle::Check())
+			.IsChecked_Lambda([this, SettingsKey]()
+			{
+				const auto* Current = MachineSettingsOverrides.Find(SettingsKey);
+				return Current && Current->bOverrideProductionBoost ? ECheckBoxState::Checked : ECheckBoxState::Unchecked;
+			})
+			.OnCheckStateChanged_Lambda([this, SettingsKey](ECheckBoxState State)
+			{
+				auto& Current = MachineSettingsOverrides.FindOrAdd(SettingsKey);
+				Current.bOverrideProductionBoost = State == ECheckBoxState::Checked;
+				if (!SFPProductionBoost::ValidOverride(Current.ProductionBoostOverride)) Current.ProductionBoostOverride = 1.0;
+				MachineGuidanceState = 1;
+				bCarryCurrentPlanProgress = false;
+				StatusText = TEXT("Maschineneinstellung geändert – bitte neu berechnen.");
+			})
+			[ SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).Text(SFPLocalization::Text(TEXT("Produktionsmultiplikator überschreiben"))) ]
+		];
+		Advanced->AddSlot().AutoHeight().Padding(0, 1)
+		[
+			SNew(SHorizontalBox)
+			+ SHorizontalBox::Slot().FillWidth(0.48f).VAlign(VAlign_Center)
+			[ SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).Text(SFPLocalization::Text(TEXT("Ausgabemultiplikator (x)"))) ]
+			+ SHorizontalBox::Slot().FillWidth(0.52f)
+			[
+				SNew(SNumericEntryBox<double>).EditableTextBoxStyle(&SFPPlannerStyle::Input())
+				.AllowSpin(true).MinValue(1.0).MaxValue(SFPProductionBoost::MaximumOverride)
+				.MinSliderValue(1.0).MaxSliderValue(10.0)
+				.IsEnabled_Lambda([this, SettingsKey]()
+				{
+					const auto* Current = MachineSettingsOverrides.Find(SettingsKey);
+					return Current && Current->bOverrideProductionBoost;
+				})
+				.Value_Lambda([this, SettingsKey]() -> TOptional<double>
+				{
+					const auto* Current = MachineSettingsOverrides.Find(SettingsKey);
+					return Current ? Current->ProductionBoostOverride : 1.0;
+				})
+				.OnValueChanged_Lambda([this, SettingsKey](double Value)
+				{
+					if (!SFPProductionBoost::ValidOverride(Value)) return;
+					MachineSettingsOverrides.FindOrAdd(SettingsKey).ProductionBoostOverride = Value;
+					MachineGuidanceState = 1;
+					bCarryCurrentPlanProgress = false;
+					StatusText = TEXT("Maschineneinstellung geändert – bitte neu berechnen.");
+				})
+			]
+		];
+		Advanced->AddSlot().AutoHeight().Padding(0, 1, 0, 3)
+		[
+			SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).AutoWrapText(true)
+			.ColorAndOpacity(SFPTheme::MutedText)
+			.Text(SFPLocalization::Text(TEXT("Gesamter Ausgabefaktor, z. B. 3, 5 oder 9. Ersetzt die Sloop-Berechnung; Zutaten bleiben pro Zyklus gleich. Strom ist eine Schätzung mit dem Maschinenexponenten. Ändert nur den Plan, nicht die Maschine im Spiel.")))
+		];
+
 		if (Option->MachineConfig.bCanChangeProductionBoost
 			&& Option->MachineConfig.ProductionBoostPerSloop > KINDA_SMALL_NUMBER)
 		{
 			const int32 MaxSloops = Option->MachineConfig.bRuntimeMaxProductionBoostKnown
 				? FMath::Max(0, Option->MachineConfig.MaxSomersloops)
 				: 64;
-			MachineSettingsBox->AddSlot().AutoHeight().Padding(0, 1)
+			Card->AddSlot().AutoHeight().Padding(0, 1)
 			[
 				SNew(SHorizontalBox)
 				+ SHorizontalBox::Slot().FillWidth(0.48f).VAlign(VAlign_Center)
 				[
-					SNew(STextBlock)
+					SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 					.Text(SFPLocalization::Text(TEXT("Sloops / Maschine")))
 				]
 				+ SHorizontalBox::Slot().FillWidth(0.52f)
 				[
-					SNew(SNumericEntryBox<int32>)
+					SNew(SNumericEntryBox<int32>).EditableTextBoxStyle(&SFPPlannerStyle::Input())
 					.AllowSpin(true)
+					.IsEnabled_Lambda([this, SettingsKey]()
+					{
+						const auto* Current = MachineSettingsOverrides.Find(SettingsKey);
+						return !Current || !Current->bOverrideProductionBoost;
+					})
 					.MinValue(0)
 					.MaxValue(MaxSloops)
 					.MinSliderValue(0)
@@ -3604,20 +3856,15 @@ void SSFPPlannerWindow::RefreshMachineSettings()
 				]
 			];
 
-			MachineSettingsBox->AddSlot().AutoHeight().Padding(0, 0, 0, 2)
+			Card->AddSlot().AutoHeight().Padding(0, 0, 0, 2)
 			[
-				SNew(STextBlock)
+				SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 				.ColorAndOpacity(SFPTheme::MutedText)
 				.Text_Lambda([this, SettingsKey, Option]()
 				{
 					const FSFPMachinePlanSettings* Current = MachineSettingsOverrides.Find(SettingsKey);
-					const int32 Count = Current != nullptr ? Current->SomersloopCount : 0;
-					double Boost = Option->MachineConfig.BaseProductionBoost
-						+ static_cast<double>(Count) * Option->MachineConfig.ProductionBoostPerSloop;
-					if (Option->MachineConfig.bRuntimeMaxProductionBoostKnown)
-					{
-						Boost = FMath::Min(Boost, Option->MachineConfig.MaxProductionBoost);
-					}
+					const double Boost = SFPProductionBoost::Resolve(Option->MachineConfig,
+						Current ? *Current : FSFPMachinePlanSettings());
 					return SFPLocalization::Text(FString::Printf(
 						TEXT("Boost: x%s · Power-Exponent: %s"),
 						*FSFPNumberFormatting::Decimal(Boost, 2),
@@ -3636,25 +3883,25 @@ void SSFPPlannerWindow::RefreshMachineSettings()
 			{
 				Fuels->Add(MakeShared<FSFPPlannerFuelOption>(Fuel));
 			}
-			MachineSettingsBox->AddSlot().AutoHeight().Padding(0, 1, 0, 6)
+			Card->AddSlot().AutoHeight().Padding(0, 1, 0, 6)
 			[
 				SNew(SHorizontalBox)
 				+ SHorizontalBox::Slot().FillWidth(0.48f).VAlign(VAlign_Center)
 				[
-					SNew(STextBlock).Text(SFPLocalization::Text(TEXT("Brennstoff")))
+					SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).Text(SFPLocalization::Text(TEXT("Brennstoff")))
 				]
 				+ SHorizontalBox::Slot().FillWidth(0.52f)
 				[
-					SNew(SComboBox<TSharedPtr<FSFPPlannerFuelOption>>)
+					SNew(SComboBox<TSharedPtr<FSFPPlannerFuelOption>>).ComboBoxStyle(&SFPPlannerStyle::Combo())
 					.OptionsSource(&Fuels.Get())
 					.MaxListHeight(300.0f)
 					.OnGenerateWidget_Lambda([](TSharedPtr<FSFPPlannerFuelOption> Fuel)
 					{
-						if (!Fuel.IsValid()) return StaticCastSharedRef<SWidget>(SNew(STextBlock));
+						if (!Fuel.IsValid()) return StaticCastSharedRef<SWidget>(SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()));
 						const FString Label = Fuel->ClassPath.IsEmpty()
 							? Fuel->DisplayName
 							: FString::Printf(TEXT("%s · %s MJ"), *Fuel->DisplayName, *FSFPNumberFormatting::Decimal(Fuel->EnergyValueMJ, 1));
-						return StaticCastSharedRef<SWidget>(SNew(STextBlock).Text(FText::FromString(Label)));
+						return StaticCastSharedRef<SWidget>(SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).Text(SFPLocalization::Text(Label)));
 					})
 					.OnSelectionChanged_Lambda([this, SettingsKey, Fuels](TSharedPtr<FSFPPlannerFuelOption> Fuel, ESelectInfo::Type Info)
 					{
@@ -3665,7 +3912,7 @@ void SSFPPlannerWindow::RefreshMachineSettings()
 						StatusText = TEXT("Brennstoff geändert – bitte Produktionsplan neu berechnen.");
 					})
 					[
-						SNew(STextBlock).Text_Lambda([this, SettingsKey, Fuels]()
+						SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).Text_Lambda([this, SettingsKey, Fuels]()
 						{
 							const FSFPMachinePlanSettings* Current = MachineSettingsOverrides.Find(SettingsKey);
 							const FString SelectedPath = Current != nullptr ? Current->FuelClassPath : FString();
@@ -3673,7 +3920,7 @@ void SSFPPlannerWindow::RefreshMachineSettings()
 							{
 								if (Fuel.IsValid() && Fuel->ClassPath == SelectedPath)
 								{
-									return SFPLocalization::Text(Fuel->DisplayName);
+									return FText::FromString(SFPLocalization::GameName(Fuel->ClassPath, Fuel->DisplayName));
 								}
 							}
 							return SFPLocalization::Text(TEXT("Automatisch"));
@@ -3690,7 +3937,7 @@ TSharedRef<ITableRow> SSFPPlannerWindow::HandleGenerateRecipeChoiceRow(
 	const TSharedRef<STableViewBase>& OwnerTable)
 {
 	TSharedRef<SVerticalBox> Body = SNew(SVerticalBox);
-	if (!Row.IsValid()) return SNew(STableRow<TSharedPtr<FSFPRecipeChoiceRow>>, OwnerTable)[Body];
+	if (!Row.IsValid()) return SNew(STableRow<TSharedPtr<FSFPRecipeChoiceRow>>, OwnerTable).Style(&SFPPlannerStyle::Row())[Body];
 	auto AppendMixedSourceControls = [this](
 		const TSharedRef<SVerticalBox>& Container,
 		const TSharedPtr<FSFPRecipeChoiceRow>& ExtractionRow)
@@ -3714,9 +3961,7 @@ TSharedRef<ITableRow> SSFPPlannerWindow::HandleGenerateRecipeChoiceRow(
 				AvailablePurities.Add(Option->Purity);
 			}
 		}
-		if (!AvailablePurities.Contains(TEXT("Unrein"))
-			|| !AvailablePurities.Contains(TEXT("Normal"))
-			|| !AvailablePurities.Contains(TEXT("Rein")))
+		if (AvailablePurities.IsEmpty())
 		{
 			return;
 		}
@@ -3755,7 +4000,7 @@ TSharedRef<ITableRow> SSFPPlannerWindow::HandleGenerateRecipeChoiceRow(
 		};
 		Container->AddSlot().AutoHeight().Padding(3, 6, 3, 2)
 		[
-			SNew(SCheckBox)
+			SNew(SCheckBox).Style(&SFPPlannerStyle::Check())
 			.IsChecked_Lambda([this, MixKey]()
 			{
 				const FSFPResourceSourceMix* Mix = ResourceSourceMixes.Find(MixKey);
@@ -3771,7 +4016,7 @@ TSharedRef<ITableRow> SSFPPlannerWindow::HandleGenerateRecipeChoiceRow(
 				if (RecipeChoiceList.IsValid()) RecipeChoiceList->RebuildList();
 			})
 			[
-				SNew(STextBlock).Text(SFPLocalization::Text(TEXT("Reinheiten automatisch verteilen")))
+				SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).Text(SFPLocalization::Text(TEXT("Reinheiten automatisch verteilen")))
 			]
 		];
 		if (!bMixed)
@@ -3780,7 +4025,7 @@ TSharedRef<ITableRow> SSFPPlannerWindow::HandleGenerateRecipeChoiceRow(
 		}
 		Container->AddSlot().AutoHeight().Padding(3, 1, 3, 3)
 		[
-			SNew(STextBlock)
+			SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 			.AutoWrapText(true)
 			.Text(SFPLocalization::Text(TEXT("Der Planner zeigt den benötigten Node-Mix. Begrenze nur Reinheiten, die dir nicht ausreichend zur Verfügung stehen; 0 schließt diese Reinheit aus.")))
 		];
@@ -3789,7 +4034,7 @@ TSharedRef<ITableRow> SSFPPlannerWindow::HandleGenerateRecipeChoiceRow(
 		{
 			Container->AddSlot().AutoHeight().Padding(3, 1, 3, 4)
 			[
-				SNew(SCheckBox)
+				SNew(SCheckBox).Style(&SFPPlannerStyle::Check())
 				.IsChecked_Lambda([this, MixKey]()
 				{
 					const FSFPResourceSourceMix* Mix = ResourceSourceMixes.Find(MixKey);
@@ -3806,7 +4051,7 @@ TSharedRef<ITableRow> SSFPPlannerWindow::HandleGenerateRecipeChoiceRow(
 					if (RecipeChoiceList.IsValid()) RecipeChoiceList->RebuildList();
 				})
 				[
-					SNew(STextBlock).Text(SFPLocalization::Text(TEXT("Bereits belegte Quellen mit einbeziehen")))
+					SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).Text(SFPLocalization::Text(TEXT("Bereits belegte Quellen mit einbeziehen")))
 				]
 			];
 		}
@@ -3814,10 +4059,10 @@ TSharedRef<ITableRow> SSFPPlannerWindow::HandleGenerateRecipeChoiceRow(
 		{
 			Container->AddSlot().AutoHeight().Padding(3, 1, 3, 4)
 			[
-				SNew(STextBlock)
+				SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 				.AutoWrapText(true)
 				.ColorAndOpacity(SFPTheme::Orange)
-				.Text(FText::FromString(
+				.Text(SFPLocalization::Text(
 					SFPLocalization::Text(TEXT("Weltinventur nicht verfügbar")).ToString()
 					+ TEXT(": ") + ResourceNodeInventoryError))
 			];
@@ -3846,12 +4091,12 @@ TSharedRef<ITableRow> SSFPPlannerWindow::HandleGenerateRecipeChoiceRow(
 				SNew(SVerticalBox)
 				+ SVerticalBox::Slot().AutoHeight()
 				[
-					SNew(STextBlock).Text(SFPLocalization::Text(Label))
+					SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).Text(SFPLocalization::Text(Label))
 				]
 				+ SVerticalBox::Slot().AutoHeight().Padding(0, 1, 0, 1)
 				[
-					SNew(STextBlock)
-					.Text(FText::FromString(Availability != nullptr
+					SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
+					.Text(SFPLocalization::Text(Availability != nullptr
 						? FString::Printf(
 							TEXT("%s %d | %s %d | %s %d"),
 							*SFPLocalization::Text(TEXT("Gesamt")).ToString(), TotalCount,
@@ -3864,9 +4109,9 @@ TSharedRef<ITableRow> SSFPPlannerWindow::HandleGenerateRecipeChoiceRow(
 				]
 				+ SVerticalBox::Slot().AutoHeight().Padding(0, 1, 0, 1)
 				[
-					SNew(STextBlock)
+					SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 					.Visibility(Availability != nullptr ? EVisibility::Visible : EVisibility::Collapsed)
-					.Text(FText::FromString(FString::Printf(
+					.Text(SFPLocalization::Text(FString::Printf(
 						TEXT("%s %d | %s %d | %s %d"),
 						*SFPLocalization::Text(TEXT("Benötigt")).ToString(), RequiredCount,
 						*SFPLocalization::Text(TEXT("Verfügbar")).ToString(), PlannedAvailable,
@@ -3875,7 +4120,7 @@ TSharedRef<ITableRow> SSFPPlannerWindow::HandleGenerateRecipeChoiceRow(
 				]
 				+ SVerticalBox::Slot().AutoHeight()
 				[
-					SNew(SCheckBox)
+					SNew(SCheckBox).Style(&SFPPlannerStyle::Check())
 					.IsChecked_Lambda([this, MixKey, LimitedMember]()
 					{
 						const FSFPResourceSourceMix* Mix = ResourceSourceMixes.Find(MixKey);
@@ -3895,12 +4140,12 @@ TSharedRef<ITableRow> SSFPPlannerWindow::HandleGenerateRecipeChoiceRow(
 						bCarryCurrentPlanProgress = false;
 					})
 					[
-						SNew(STextBlock).Text(SFPLocalization::Text(TEXT("Verfügbarkeit begrenzen")))
+						SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).Text(SFPLocalization::Text(TEXT("Verfügbarkeit begrenzen")))
 					]
 				]
 				+ SVerticalBox::Slot().AutoHeight()
 				[
-					SNew(SNumericEntryBox<int32>)
+					SNew(SNumericEntryBox<int32>).EditableTextBoxStyle(&SFPPlannerStyle::Input())
 					.Visibility_Lambda([this, MixKey, LimitedMember]()
 					{
 						const FSFPResourceSourceMix* Mix = ResourceSourceMixes.Find(MixKey);
@@ -3955,9 +4200,7 @@ TSharedRef<ITableRow> SSFPPlannerWindow::HandleGenerateRecipeChoiceRow(
 				AvailablePurities.Add(Option->Purity);
 			}
 		}
-		if (!AvailablePurities.Contains(TEXT("Unrein"))
-			|| !AvailablePurities.Contains(TEXT("Normal"))
-			|| !AvailablePurities.Contains(TEXT("Rein")))
+		if (AvailablePurities.IsEmpty())
 		{
 			return false;
 		}
@@ -3970,13 +4213,13 @@ TSharedRef<ITableRow> SSFPPlannerWindow::HandleGenerateRecipeChoiceRow(
 	};
 	Body->AddSlot().AutoHeight().Padding(3, 6)
 	[
-		SNew(STextBlock).Text(FText::FromString(
+		SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).Text(SFPLocalization::Text(
 			SFPLocalization::Text(TEXT("Ausgabe")).ToString() + TEXT(": ")
 			+ CurrentPlannerItemName(Row->ItemName, Row->ItemClassPath)))
 	];
 	Body->AddSlot().AutoHeight().Padding(3, 2)
 	[
-		SNew(STextBlock).AutoWrapText(true).Text_Lambda([this, Row]()
+		SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).AutoWrapText(true).Text_Lambda([this, Row]()
 		{
 			return SFPLocalization::Text(RecipeOverrides.Contains(Row->ItemClassPath)
 				? TEXT("Eigene Auswahl – nach Änderungen neu berechnen")
@@ -3993,7 +4236,7 @@ TSharedRef<ITableRow> SSFPPlannerWindow::HandleGenerateRecipeChoiceRow(
 	{
 		Body->AddSlot().AutoHeight().Padding(3, 2, 3, 6)
 		[
-			SNew(STextBlock).AutoWrapText(true).Text(SFPLocalization::Text(
+			SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).AutoWrapText(true).Text(SFPLocalization::Text(
 				Row->Selected->bProcessesResource
 				? TEXT("Verarbeitung im Miner: Das Zusatzmodul erzeugt die oben angegebene Ausgabe direkt aus dem Rohstoff. Für reinen Erzabbau mit separater Verarbeitung unter Bezugsweg ein Herstellungsrezept wählen und neu berechnen. Danach die Bohrköpfe beim benötigten Erz einstellen.")
 				: TEXT("Reiner Rohstoffabbau: Der Miner liefert den Rohstoff unverarbeitet. Die Auswahl unten gilt für diese Ausgabe.")))
@@ -4037,15 +4280,15 @@ TSharedRef<ITableRow> SSFPPlannerWindow::HandleGenerateRecipeChoiceRow(
 			if (Row->Selected.IsValid() && *Value == Row->Selected.Get()->*Field) Initial = Value;
 		Body->AddSlot().AutoHeight().Padding(3, 1)
 		[
-			SNew(STextBlock).Text(SFPLocalization::Text(Labels[FieldIndex]))
+			SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).Text(SFPLocalization::Text(Labels[FieldIndex]))
 		];
 		Body->AddSlot().AutoHeight().Padding(3, 0, 3, 4)
 		[
-			SNew(SComboBox<TSharedPtr<FString>>)
+			SNew(SComboBox<TSharedPtr<FString>>).ComboBoxStyle(&SFPPlannerStyle::Combo())
 			.OptionsSource(&Values.Get()).InitiallySelectedItem(Initial).MaxListHeight(320.0f)
 			.OnGenerateWidget_Lambda([](TSharedPtr<FString> Value)
 			{
-				return StaticCastSharedRef<SWidget>(SNew(STextBlock).Text(Value.IsValid() ? SFPLocalization::Text(*Value) : FText::GetEmpty()));
+				return StaticCastSharedRef<SWidget>(SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).Text(Value.IsValid() ? SFPLocalization::Text(*Value) : FText::GetEmpty()));
 			})
 			.OnSelectionChanged_Lambda([this, Row, Values, Fields, FieldIndex, Field](TSharedPtr<FString> Value, ESelectInfo::Type Info)
 			{
@@ -4073,7 +4316,7 @@ TSharedRef<ITableRow> SSFPPlannerWindow::HandleGenerateRecipeChoiceRow(
 				RefreshMachineSettings();
 			})
 			[
-				SNew(STextBlock).Text_Lambda([Row, Field]()
+				SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).Text_Lambda([Row, Field]()
 				{
 					return Row->Selected.IsValid() ? SFPLocalization::Text(Row->Selected.Get()->*Field) : FText::GetEmpty();
 				})
@@ -4082,7 +4325,7 @@ TSharedRef<ITableRow> SSFPPlannerWindow::HandleGenerateRecipeChoiceRow(
 	}
 	Body->AddSlot().AutoHeight().Padding(3, 2)
 	[
-		SNew(STextBlock).AutoWrapText(true).Text_Lambda([Row]()
+		SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).AutoWrapText(true).Text_Lambda([Row]()
 		{
 			if (!Row->Selected.IsValid()) return FText::GetEmpty();
 			const FString Locked = Row->Selected->bAvailable ? FString() : TEXT("Gesperrt – im aktuellen Spielstand nicht verfügbar. ");
@@ -4098,15 +4341,15 @@ TSharedRef<ITableRow> SSFPPlannerWindow::HandleGenerateRecipeChoiceRow(
 		if (!RawRow.IsValid() || !RawRow->Selected.IsValid()) continue;
 		Body->AddSlot().AutoHeight().Padding(3, 10, 3, 4)
 		[
-			SNew(STextBlock)
-			.Text(FText::FromString(
+			SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
+			.Text(SFPLocalization::Text(
 				SFPLocalization::Text(TEXT("Rohstoff & Miner")).ToString() + TEXT(": ")
 				+ CurrentPlannerItemName(RawRow->ItemName, RawRow->ItemClassPath)))
 			.Font(FCoreStyle::GetDefaultFontStyle(TEXT("Bold"), 10))
 		];
 		Body->AddSlot().AutoHeight().Padding(3, 2, 3, 6)
 		[
-			SNew(STextBlock).AutoWrapText(true).Text(SFPLocalization::Text(
+			SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).AutoWrapText(true).Text(SFPLocalization::Text(
 				TEXT("Reiner Rohstoffabbau: Der Miner liefert den Rohstoff unverarbeitet. Die Auswahl unten gilt für diese Ausgabe.")))
 		];
 		TArray<FField> RawFields;
@@ -4153,15 +4396,15 @@ TSharedRef<ITableRow> SSFPPlannerWindow::HandleGenerateRecipeChoiceRow(
 			}
 			Body->AddSlot().AutoHeight().Padding(3, 1)
 			[
-				SNew(STextBlock).Text(SFPLocalization::Text(RawLabels[FieldIndex]))
+				SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).Text(SFPLocalization::Text(RawLabels[FieldIndex]))
 			];
 			Body->AddSlot().AutoHeight().Padding(3, 0, 3, 4)
 			[
-				SNew(SComboBox<TSharedPtr<FString>>)
+				SNew(SComboBox<TSharedPtr<FString>>).ComboBoxStyle(&SFPPlannerStyle::Combo())
 				.OptionsSource(&Values.Get()).InitiallySelectedItem(Initial).MaxListHeight(320.0f)
 				.OnGenerateWidget_Lambda([](TSharedPtr<FString> Value)
 				{
-					return StaticCastSharedRef<SWidget>(SNew(STextBlock).Text(
+					return StaticCastSharedRef<SWidget>(SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).Text(
 						Value.IsValid() ? SFPLocalization::Text(*Value) : FText::GetEmpty()));
 				})
 				.OnSelectionChanged_Lambda([this, RawRow, Values, RawFields, FieldIndex, Field](
@@ -4192,7 +4435,7 @@ TSharedRef<ITableRow> SSFPPlannerWindow::HandleGenerateRecipeChoiceRow(
 					RefreshMachineSettings();
 				})
 				[
-					SNew(STextBlock).Text_Lambda([RawRow, Field]()
+					SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).Text_Lambda([RawRow, Field]()
 					{
 						return RawRow->Selected.IsValid()
 							? SFPLocalization::Text(RawRow->Selected.Get()->*Field)
@@ -4203,7 +4446,7 @@ TSharedRef<ITableRow> SSFPPlannerWindow::HandleGenerateRecipeChoiceRow(
 		}
 		Body->AddSlot().AutoHeight().Padding(3, 2)
 		[
-			SNew(STextBlock).AutoWrapText(true).Text_Lambda([RawRow]()
+			SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body()).AutoWrapText(true).Text_Lambda([RawRow]()
 			{
 				if (!RawRow->Selected.IsValid()) return FText::GetEmpty();
 				const FString Locked = RawRow->Selected->bAvailable
@@ -4215,7 +4458,7 @@ TSharedRef<ITableRow> SSFPPlannerWindow::HandleGenerateRecipeChoiceRow(
 	}
 	Body->AddSlot().AutoHeight().Padding(3, 2, 3, 8)
 	[
-		SNew(SButton).Text(SFPLocalization::Text(TEXT("Diese Einstellungen bestätigen")))
+		SNew(SButton).ButtonStyle(&SFPPlannerStyle::Button()).Text(SFPLocalization::Text(TEXT("Diese Einstellungen bestätigen")))
 		.OnClicked_Lambda([this, Row]()
 		{
 			if (Row->Selected.IsValid())
@@ -4233,7 +4476,7 @@ TSharedRef<ITableRow> SSFPPlannerWindow::HandleGenerateRecipeChoiceRow(
 			return FReply::Handled();
 		})
 	];
-	return SNew(STableRow<TSharedPtr<FSFPRecipeChoiceRow>>, OwnerTable)[Body];
+	return SNew(STableRow<TSharedPtr<FSFPRecipeChoiceRow>>, OwnerTable).Style(&SFPPlannerStyle::Row())[Body];
 }
 
 FReply SSFPPlannerWindow::HandleResetRecipeChoices()
@@ -4266,7 +4509,7 @@ TSharedRef<ITableRow> SSFPPlannerWindow::HandleGenerateInputBudgetRow(
 			TEXT("Bedarf %s/min"),
 			*FSFPNumberFormatting::Decimal(Input->RequiredRatePerMinute))
 		: TEXT("Ungültiger Eingang");
-	return SNew(STableRow<TSharedPtr<FSFPInputBudgetOption>>, OwnerTable)
+	return SNew(STableRow<TSharedPtr<FSFPInputBudgetOption>>, OwnerTable).Style(&SFPPlannerStyle::Row())
 	[
 		SNew(SHorizontalBox)
 		+ SHorizontalBox::Slot()
@@ -4274,23 +4517,23 @@ TSharedRef<ITableRow> SSFPPlannerWindow::HandleGenerateInputBudgetRow(
 		.VAlign(VAlign_Center)
 		.Padding(2.0f, 1.0f, 5.0f, 1.0f)
 		[
-			SNew(STextBlock)
-			.Text(Input.IsValid() ? FText::FromString(Input->ItemName) : FText::GetEmpty())
-			.ToolTipText(Input.IsValid() ? FText::FromString(Input->ItemClassPath) : FText::GetEmpty())
+			SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
+			.Text(Input.IsValid() ? FText::FromString(SFPLocalization::GameName(Input->ItemClassPath, Input->ItemName)) : FText::GetEmpty())
+			.ToolTipText(Input.IsValid() ? SFPLocalization::Text(Input->ItemClassPath) : FText::GetEmpty())
 		]
 		+ SHorizontalBox::Slot()
 		.FillWidth(0.30f)
 		.VAlign(VAlign_Center)
 		.Padding(0.0f, 1.0f, 5.0f, 1.0f)
 		[
-			SNew(STextBlock)
+			SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 			.Text(SFPLocalization::Text(Requirement))
 		]
 		+ SHorizontalBox::Slot()
 		.FillWidth(0.25f)
 		.VAlign(VAlign_Center)
 		[
-			SNew(SNumericEntryBox<double>)
+			SNew(SNumericEntryBox<double>).EditableTextBoxStyle(&SFPPlannerStyle::Input())
 			.AllowSpin(true)
 			.MinValue(0.0)
 			.MaxValue(1000000000.0)
@@ -4456,8 +4699,24 @@ FReply SSFPPlannerWindow::HandleCalculateFromInputs()
 	return FReply::Handled();
 }
 
+bool SSFPPlannerWindow::HasPendingCalculation() const
+{
+    return MachineGuidanceState == 1 || IsPowerPlanRequestDirty();
+}
+
 FReply SSFPPlannerWindow::HandleSavePlan()
 {
+    if (bSharedPlanRequestPending) return FReply::Handled();
+    if (HasPendingCalculation())
+    {
+        const auto Before=CurrentPlan;
+        HandleCalculate();
+        if (!CurrentPlan.IsValid() || CurrentPlan==Before || !CurrentPlan->bSuccess || HasPendingCalculation())
+        {
+            StatusText=SFPLocalization::Select(TEXT("Nicht gespeichert: Neuberechnung erforderlich oder fehlgeschlagen. "),TEXT("Not saved: recalculation required or failed. "))+StatusText;
+            return FReply::Handled();
+        }
+    }
 	if (!CurrentPlan.IsValid())
 	{
 		StatusText = TEXT("Zuerst einen Produktionsplan berechnen");
@@ -4500,6 +4759,7 @@ FReply SSFPPlannerWindow::HandleSavePlan()
 
 FReply SSFPPlannerWindow::HandleLoadSavedPlan()
 {
+    if (bSharedPlanRequestPending) return FReply::Handled();
 	if (!SelectedSavedPlan.IsValid())
 	{
 		StatusText = TEXT("Bitte zuerst einen gespeicherten Plan aus der Liste auswählen");
@@ -4544,11 +4804,21 @@ FReply SSFPPlannerWindow::HandleLoadSavedPlan()
 
 FReply SSFPPlannerWindow::HandleDeleteSavedPlan()
 {
+    if (bSharedPlanRequestPending) return FReply::Handled();
 	if (!SelectedSavedPlan.IsValid())
 	{
 		StatusText = TEXT("Bitte zuerst einen gespeicherten Plan aus der Liste auswählen");
 		return FReply::Handled();
 	}
+    if (PendingDeleteFile != SelectedSavedPlan->FileName || PendingDeleteRevision != SelectedSavedPlan->Revision)
+    {
+        PendingDeleteFile=SelectedSavedPlan->FileName;
+        PendingDeleteRevision=SelectedSavedPlan->Revision;
+        StatusText=(SFPLocalization::IsGerman() ? FString::Printf(TEXT("Löschen bestätigen: %s. Erneut auf BESTÄTIGEN klicken oder ABBRECHEN."),*SelectedSavedPlan->Name) : FString::Printf(TEXT("Confirm deletion: %s. Click CONFIRM again or CANCEL."),*SelectedSavedPlan->Name));
+        return FReply::Handled();
+    }
+    PendingDeleteFile.Reset();
+
 	if (bSharedPlanMode)
 	{
 		if (!SelectedSavedPlan->bCanDelete)
@@ -4599,6 +4869,8 @@ FReply SSFPPlannerWindow::HandleDeleteSavedPlan()
 
 FReply SSFPPlannerWindow::HandleTogglePlanScope()
 {
+    if (bSharedPlanRequestPending) return FReply::Handled();
+    PendingDeleteFile.Reset();
 	bSharedPlanMode = !bSharedPlanMode;
 	bCarryCurrentPlanProgress = false;
 	bSharedPlanRequestPending = false;
@@ -4677,6 +4949,7 @@ bool SSFPPlannerWindow::QueueSharedPlanSave(
 
 FReply SSFPPlannerWindow::HandleClose()
 {
+    if (GraphPanel.IsValid()) GraphPanel->SaveLocalView(ActiveTabIndex);
 	if (bCapturingPlannerHotkey)
 	{
 		bCapturingPlannerHotkey = false;
@@ -4715,7 +4988,7 @@ FText SSFPPlannerWindow::GetHotkeyButtonText() const
 	const FString DisplayName = SFPPlannerHotkey::GetDisplayName();
 	return DisplayName.IsEmpty()
 		? SFPLocalization::Text(TEXT("DEAKTIVIERT"))
-		: FText::FromString(DisplayName);
+		: SFPLocalization::Text(DisplayName);
 }
 
 FReply SSFPPlannerWindow::HandleResetGraph()
@@ -4752,6 +5025,9 @@ void SSFPPlannerWindow::HandleNodeCompletionChanged(const int32 NodeId, const bo
 	}
 
 	Node->bCompleted = bCompleted;
+	if (FSFPBuildChecklist::Required(*Node) > 0)
+		FSFPBuildChecklist::SetDone(*Node, bCompleted ? FSFPBuildChecklist::Required(*Node) : 0);
+	FSFPBuildChecklist::Changed(PlayerController.Get());
 	if (GraphPanel.IsValid())
 	{
 		GraphPanel->RefreshCompletionState();
@@ -4762,6 +5038,11 @@ void SSFPPlannerWindow::HandleNodeCompletionChanged(const int32 NodeId, const bo
 	if (!PersistCurrentPlan(false))
 	{
 		StatusText = ProgressMessage + TEXT(" — automatisches Speichern fehlgeschlagen");
+		return;
+	}
+	if (FSFPBuildChecklist::Required(*Node) > 0)
+	{
+		StatusText = ProgressMessage; // Personal checklist never broadcasts to other players.
 		return;
 	}
 	if (bSharedPlanMode
@@ -4796,15 +5077,13 @@ FReply SSFPPlannerWindow::HandleSelectTab(const int32 TabIndex)
 	{
 		LastFactoryPowerDemandMW = FMath::Max(0.0, CurrentPlan->TotalBasePowerMW);
 	}
-	ActiveTabIndex = FMath::Clamp(TabIndex, PlanningTabIndex, GraphTabIndex);
+	ActiveTabIndex = FMath::Clamp(TabIndex, PlanningTabIndex, 6);
+    if (ActiveTabIndex == 6) RefreshByproducts();
 	if (TabSwitcher.IsValid())
 	{
 		TabSwitcher->SetActiveWidgetIndex(ActiveTabIndex);
 	}
-	if (ActiveTabIndex == GraphTabIndex && GraphPanel.IsValid())
-	{
-		GraphPanel->ResetView();
-	}
+    if (GraphPanel.IsValid()) GraphPanel->SaveLocalView(ActiveTabIndex);
 	Invalidate(EInvalidateWidgetReason::Paint);
 	return FReply::Handled();
 }
@@ -4875,7 +5154,7 @@ FText SSFPPlannerWindow::GetFactoryPowerDemandText() const
 			: FString::Printf(
 				TEXT("Active target: %s MW from the factory plan. This replaces the manual net target; reserve and fuel-production self-consumption are added automatically."),
 				*FormattedDemand);
-		return FText::FromString(ActiveDetail);
+		return SFPLocalization::Text(ActiveDetail);
 	}
 	const FString Detail = SFPLocalization::IsGerman()
 		? FString::Printf(
@@ -4884,7 +5163,7 @@ FText SSFPPlannerWindow::GetFactoryPowerDemandText() const
 		: FString::Printf(
 			TEXT("Available factory demand: %s MW. Enable this option to replace the manual net target."),
 			*FormattedDemand);
-	return FText::FromString(Detail);
+	return SFPLocalization::Text(Detail);
 }
 
 double SSFPPlannerWindow::ResolvePowerTargetNetMW() const
@@ -5014,7 +5293,7 @@ FText SSFPPlannerWindow::GetSelectedPowerGeneratorText() const
 		return SFPLocalization::Text(TEXT("Kein Generator geladen"));
 	}
 	return SelectedPowerGenerator->ClassPath.IsEmpty()
-		? FText::FromString(SelectedPowerGenerator->DisplayName)
+		? FText::FromString(SFPLocalization::GameName(SelectedPowerGenerator->ClassPath, SelectedPowerGenerator->DisplayName))
 		: SFPLocalization::Text(FString::Printf(
 			TEXT("%s · %s%s MW"),
 			*SelectedPowerGenerator->DisplayName,
@@ -5029,7 +5308,7 @@ FText SSFPPlannerWindow::GetSelectedPowerFuelText() const
 		return SFPLocalization::Text(TEXT("Kein Brennstoff geladen"));
 	}
 	return SelectedPowerFuel->ClassPath.IsEmpty() || SelectedPowerFuel->bFuelFree
-		? FText::FromString(SelectedPowerFuel->DisplayName)
+		? FText::FromString(SFPLocalization::GameName(SelectedPowerFuel->ClassPath, SelectedPowerFuel->DisplayName))
 		: SFPLocalization::Text(FString::Printf(
 			TEXT("%s · %s MJ"),
 			*SelectedPowerFuel->DisplayName,
@@ -5119,6 +5398,7 @@ FText SSFPPlannerWindow::GetPowerSummaryText() const
 	{
 		Summary += TEXT("ÄNDERUNGEN NOCH NICHT BERECHNET\nDer darunter angezeigte Stromplan ist das letzte erfolgreiche Ergebnis. Strom- und Brennstoffproduktion neu berechnen, um die aktuelle Auswahl zu übernehmen.\n\n");
 	}
+	if (Plan.bPowerFromInputs) Summary += BuildPowerInputReport(Plan) + TEXT("\n\n");
 	if (Plan.bMaximumPowerPlan)
 	{
 		if (Plan.bMaximumPowerSearchCapped)
@@ -5164,8 +5444,8 @@ FText SSFPPlannerWindow::GetPowerSummaryText() const
 		*FSFPNumberFormatting::Decimal(Plan.NetPowerMW, 2),
 		*FSFPNumberFormatting::Decimal(Plan.ReservePowerMW, 2),
 		*FSFPNumberFormatting::Decimal(Plan.PowerReservePercent, 1),
-		*Plan.SelectedGeneratorDisplayName,
-		*Plan.SelectedFuelDisplayName,
+		*SFPLocalization::GameName(Plan.SelectedGeneratorClassPath,Plan.SelectedGeneratorDisplayName),
+		*SFPLocalization::GameName(Plan.SelectedFuelClassPath,Plan.SelectedFuelDisplayName),
 		*FSFPNumberFormatting::Decimal(Plan.GeneratorPowerMW, 2),
 		*FSFPNumberFormatting::Decimal(Plan.ConfiguredGeneratorClockPercent, 1),
 		*FSFPNumberFormatting::Decimal(Plan.GeneratorBasePowerMW > KINDA_SMALL_NUMBER ? Plan.GeneratorBasePowerMW : Plan.GeneratorPowerMW, 2),
@@ -5242,7 +5522,7 @@ FText SSFPPlannerWindow::GetPowerSummaryText() const
 			{
 				Summary += FString::Printf(
 					TEXT("• %s: %s/min\n"),
-					*Input->ItemName,
+					*SFPLocalization::GameName(Input->ItemClassPath,Input->ItemName),
 					*FSFPNumberFormatting::Decimal(Input->RequiredRatePerMinute, 3));
 			}
 		}
@@ -5259,7 +5539,7 @@ FText SSFPPlannerWindow::GetPowerSummaryText() const
 		bHasByproducts = true;
 		Summary += FString::Printf(
 			TEXT("• %s: %s/min\n"),
-			*Node.Title,
+			*SFPLocalization::GameName(Node.ClassPath,Node.Title),
 			*FSFPNumberFormatting::Decimal(Node.RatePerMinute, 3));
 	}
 	if (!bHasByproducts)
@@ -5285,7 +5565,8 @@ bool SSFPPlannerWindow::IsPowerPlanRequestDirty() const
 		? SelectedPowerGenerator->ClassPath : FString();
 	const FString FuelPath = SelectedPowerFuel.IsValid()
 		? SelectedPowerFuel->ClassPath : FString();
-	return !FMath::IsNearlyEqual(CurrentPlan->RequestedNetPowerMW, ResolvePowerTargetNetMW(), 0.001)
+	return bPowerInputsDirty || CurrentPlan->bPowerFromInputs != bPowerFromInputs
+        || !FMath::IsNearlyEqual(CurrentPlan->RequestedNetPowerMW, ResolvePowerTargetNetMW(), 0.001)
 		|| !FMath::IsNearlyEqual(CurrentPlan->PowerReservePercent, PowerReservePercent, 0.001)
 		|| CurrentPlan->RequestedGeneratorClassPath != GeneratorPath
 		|| CurrentPlan->RequestedFuelClassPath != FuelPath
@@ -5370,7 +5651,11 @@ FText SSFPPlannerWindow::GetMachineSummaryText() const
 			}
 		}
 		FString OperatingDetail = BuildClockingBreakdown(*MachineNode);
-		if (MachineNode->SomersloopCount > 0)
+		if (MachineNode->bOverrideProductionBoost)
+		{
+			OperatingDetail += FString::Printf(TEXT(" | Boost x%s (manual)"), *FSFPNumberFormatting::Decimal(MachineNode->ProductionBoost, 3));
+		}
+		else if (MachineNode->SomersloopCount > 0)
 		{
 			OperatingDetail += FString::Printf(
 				TEXT(" | %d Somersloop(s)/Maschine | Boost %s%%"),
@@ -5510,16 +5795,18 @@ FText SSFPPlannerWindow::GetSelectedSavedPlanText() const
 	}
 	if (SelectedSavedPlan->bPowerProductionPlan)
 	{
-		return SFPLocalization::Text(FString::Printf(
-			TEXT("%s — Stromversorgung (%s MW netto)"),
+		return SFPLocalization::Text((SFPLocalization::IsGerman() ? FString::Printf(TEXT("%s — Stromversorgung (%s MW netto)"),
 			*SelectedSavedPlan->Name,
-			*FSFPNumberFormatting::Decimal(SelectedSavedPlan->TargetRatePerMinute, 2)));
+			*FSFPNumberFormatting::Decimal(SelectedSavedPlan->TargetRatePerMinute, 2)) : FString::Printf(TEXT("%s — Power supply (%s MW net)"),
+			*SelectedSavedPlan->Name,
+			*FSFPNumberFormatting::Decimal(SelectedSavedPlan->TargetRatePerMinute, 2))));
 	}
 	return SelectedSavedPlan->TargetCount > 1
-		? SFPLocalization::Text(FString::Printf(
-			TEXT("%s — %d Endprodukte"),
+		? SFPLocalization::Text((SFPLocalization::IsGerman() ? FString::Printf(TEXT("%s — %d Endprodukte"),
 			*SelectedSavedPlan->Name,
-			SelectedSavedPlan->TargetCount))
+			SelectedSavedPlan->TargetCount) : FString::Printf(TEXT("%s — %d end products"),
+			*SelectedSavedPlan->Name,
+			SelectedSavedPlan->TargetCount)))
 		: SFPLocalization::Text(FString::Printf(
 			TEXT("%s — %s (%s/min)"),
 			*SelectedSavedPlan->Name,
@@ -5543,6 +5830,7 @@ void SSFPPlannerWindow::HandleSavedPlanSelected(
 	const ESelectInfo::Type SelectInfo)
 {
 	if (SelectInfo != ESelectInfo::Direct) bCarryCurrentPlanProgress = false;
+	PendingDeleteFile.Reset();
 	SelectedSavedPlan = MoveTemp(Plan);
 	if (SelectedSavedPlan.IsValid())
 	{
@@ -5556,19 +5844,20 @@ void SSFPPlannerWindow::HandleSavedPlanSelected(
 
 TSharedRef<SWidget> SSFPPlannerWindow::HandleGenerateSavedPlanWidget(TSharedPtr<FSFPSavedPlanInfo> Plan)
 {
-	FString Label = TEXT("Ungültiger gespeicherter Plan");
+	FString Label = SFPLocalization::Select(TEXT("Ungültiger gespeicherter Plan"),TEXT("Invalid saved plan"));
 	if (Plan.IsValid())
 	{
 		if (Plan->bPowerProductionPlan)
 		{
-			Label = FString::Printf(
-				TEXT("%s — Stromversorgung (%s MW netto)"),
+			Label = (SFPLocalization::IsGerman() ? FString::Printf(TEXT("%s — Stromversorgung (%s MW netto)"),
 				*Plan->Name,
-				*FSFPNumberFormatting::Decimal(Plan->TargetRatePerMinute, 2));
+				*FSFPNumberFormatting::Decimal(Plan->TargetRatePerMinute, 2)) : FString::Printf(TEXT("%s — Power supply (%s MW net)"),
+				*Plan->Name,
+				*FSFPNumberFormatting::Decimal(Plan->TargetRatePerMinute, 2)));
 		}
 		else if (Plan->TargetCount > 1)
 		{
-			Label = FString::Printf(TEXT("%s — %d Endprodukte"), *Plan->Name, Plan->TargetCount);
+			Label = (SFPLocalization::IsGerman() ? FString::Printf(TEXT("%s — %d Endprodukte"), *Plan->Name, Plan->TargetCount) : FString::Printf(TEXT("%s — %d end products"), *Plan->Name, Plan->TargetCount));
 		}
 		else
 		{
@@ -5581,14 +5870,14 @@ TSharedRef<SWidget> SSFPPlannerWindow::HandleGenerateSavedPlanWidget(TSharedPtr<
 		if (bSharedPlanMode)
 		{
 			const FString Owner = Plan->OwnerName.IsEmpty() ? TEXT("Server") : Plan->OwnerName;
-			Label += FString::Printf(TEXT(" — erstellt von %s"), *Owner);
+			Label += (SFPLocalization::IsGerman() ? FString::Printf(TEXT(" — erstellt von %s"), *Owner) : FString::Printf(TEXT(" — created by %s"), *Owner));
 			if (!Plan->UpdatedBy.IsEmpty() && Plan->UpdatedBy != Owner)
 			{
-				Label += FString::Printf(TEXT(", zuletzt %s"), *Plan->UpdatedBy);
+				Label += (SFPLocalization::IsGerman() ? FString::Printf(TEXT(", zuletzt %s"), *Plan->UpdatedBy) : FString::Printf(TEXT(", last updated by %s"), *Plan->UpdatedBy));
 			}
 		}
 	}
-	return SNew(STextBlock)
+	return SNew(STextBlock).TextStyle(&SFPPlannerStyle::Body())
 		.Text(SFPLocalization::Text(Label));
 }
 
@@ -5768,6 +6057,18 @@ void SSFPPlannerWindow::ReceiveSharedPlan(
 		return;
 	}
 
+    // A shared plan carries the production design, not another player's checklist.
+    for (auto& Node : Plan->Nodes)
+    {
+        if (FSFPBuildChecklist::Required(Node) > 0)
+        { Node.bCompleted = false; Node.ObservedBuildCount = 0; Node.ManualBuildCorrection = 0; Node.bBuildProgressInitialized = false; Node.bIncludeExistingBuilds = false; }
+    }
+    Plan->BuildProjectId.Empty(); Plan->bBuildProjectStarted = false;
+    Plan->bHasBuildArea = false; Plan->bBuildListVisible = true;
+    if (CurrentPlan.IsValid() && ActiveSharedPlanFileName == Summary.FileName)
+    {
+        CarryForwardNodeCompletion(CurrentPlan.Get(), *Plan);
+    }
 	ApplyPlanToUI(Plan);
 	bSharedPlanContentDirty = false;
 	PersistCurrentPlan(false);
@@ -6001,8 +6302,36 @@ void SSFPPlannerWindow::ApplyPlanToUI(const TSharedPtr<FSFPPlanResult>& Plan)
 		return;
 	}
 
+	for (auto& Edge : Plan->Edges)
+	{
+		Edge.ItemName = SFPLocalization::GameName(Edge.ItemClassPath, Edge.ItemName);
+	}
+	for (auto& Supply : Plan->Supplies)
+	{
+		Supply.DisplayName = SFPLocalization::GameName(Supply.ItemClassPath, Supply.DisplayName);
+	}
+	for (auto& Target : Plan->Targets)
+	{
+		Target.DisplayName = SFPLocalization::GameName(Target.ItemClassPath, Target.DisplayName);
+	}
+	for (auto& Node : Plan->Nodes)
+	{
+		if (Node.Type != ESFPPlanNodeType::Source && Node.Type != ESFPPlanNodeType::Cycle)
+		{
+			Node.Title = SFPLocalization::GameName(Node.ClassPath, Node.Title);
+		}
+		Node.FuelDisplayName = SFPLocalization::GameName(Node.FuelClassPath, Node.FuelDisplayName);
+	}
+	for (auto* Costs : {&Plan->MachineConstructionCosts, &Plan->InfrastructureConstructionCosts, &Plan->ConstructionCosts})
+	{
+		for (auto& Cost : *Costs)
+		{
+			Cost.DisplayName = SFPLocalization::GameName(Cost.ItemClassPath, Cost.DisplayName);
+		}
+	}
 	MachineGuidanceState = 0;
 	CurrentPlan = Plan;
+	FSFPBuildChecklist::Attach(PlayerController.Get(), CurrentPlan);
 	if (Plan->bPowerProductionPlan)
 	{
 		bUseCurrentFactoryPowerDemand = false;
@@ -6014,9 +6343,10 @@ void SSFPPlannerWindow::ApplyPlanToUI(const TSharedPtr<FSFPPlanResult>& Plan)
 	bCarryCurrentPlanProgress = true;
 	bOnlyAvailable = Plan->bOnlyAvailableRecipes;
 	RefreshProducts();
+    SelectedPipeline.Reset(); // Empty in old plans means automatic, not the previous plan's selection.
 	RefreshTransportChoices(
 		Plan->SelectedConveyorClassPath,
-		Plan->SelectedConveyorLiftClassPath);
+		Plan->SelectedConveyorLiftClassPath, Plan->SelectedPipelineClassPath);
 	EstimatedConnectionLengthMeters = FMath::Clamp(Plan->EstimatedConnectionLengthMeters, 0.5, 1000.0);
 	PowerTargetNetMW = FMath::Max(0.1, Plan->RequestedNetPowerMW > 0.0
 		? Plan->RequestedNetPowerMW
@@ -6041,9 +6371,13 @@ void SSFPPlannerWindow::ApplyPlanToUI(const TSharedPtr<FSFPPlanResult>& Plan)
 	MachineSettingsOverrides = Plan->MachineSettings;
 	ResourceSourceMixes = Plan->ResourceSourceMixes;
     bInputPlanning = Plan->bInputPlanning;
-    SelectedSupplies.Reset();
-    for (const auto& Supply : Plan->Supplies) SelectedSupplies.Add(MakeShared<FSFPPlanSupply>(Supply));
-    RefreshSupplyRows();
+    bPowerFromInputs = Plan->bPowerFromInputs;
+    bPowerAllowAdditionalInputs = Plan->bPowerAllowAdditionalInputs;
+    bPowerInputsDirty = false;
+    PowerSupplies.Reset(); SelectedSupplies.Reset();
+    for (const auto& Supply : Plan->Supplies)
+        (Plan->bPowerFromInputs ? PowerSupplies : SelectedSupplies).Add(MakeShared<FSFPPlanSupply>(Supply));
+    RefreshPowerSupplyRows(); RefreshSupplyRows();
 	SelectedTargets.Reset();
 	if (Plan->bPowerProductionPlan)
 	{
@@ -6058,7 +6392,7 @@ void SSFPPlannerWindow::ApplyPlanToUI(const TSharedPtr<FSFPPlanResult>& Plan)
 		}
 		if (GraphPanel.IsValid())
 		{
-			GraphPanel->SetPlan(Plan);
+			SetGraphPlan(Plan);
 		}
 		RefreshRecipeChoices(Plan);
 		RefreshInputBudgets(Plan, false);
@@ -6067,6 +6401,7 @@ void SSFPPlannerWindow::ApplyPlanToUI(const TSharedPtr<FSFPPlanResult>& Plan)
 		{
 			TabSwitcher->SetActiveWidgetIndex(ActiveTabIndex);
 		}
+		RestoreViewTab();
 		return;
 	}
 	TArray<FSFPPlanTarget> RestoredTargets = bInputPlanning ? Plan->InputPlanningTargets : Plan->Targets;
@@ -6125,14 +6460,17 @@ void SSFPPlannerWindow::ApplyPlanToUI(const TSharedPtr<FSFPPlanResult>& Plan)
 	}
 	if (GraphPanel.IsValid())
 	{
-		GraphPanel->SetPlan(Plan);
+		SetGraphPlan(Plan);
 	}
 	RefreshRecipeChoices(Plan);
 	RefreshInputBudgets(Plan, false);
+    RestoreViewTab();
 }
 
 void SSFPPlannerWindow::RestoreLastPlan()
 {
+	if (const auto Active = FSFPBuildChecklist::ActivePlan(PlayerController.Get()); Active.IsValid())
+	{ ApplyPlanToUI(Active); return; }
 	FString Path;
 	FString Error;
 	TSharedPtr<FSFPPlanResult> SavedPlan = FSFPPlannerPersistence::LoadLastPlan(Path, Error);
@@ -6160,6 +6498,7 @@ bool SSFPPlannerWindow::PersistCurrentPlan(const bool bShowStatus)
 		return false;
 	}
 	CaptureInputBudgetsToPlan();
+	FSFPBuildChecklist::Attach(PlayerController.Get(), CurrentPlan);
 
 	FString Path;
 	FString Error;
@@ -6221,4 +6560,25 @@ FReply SSFPPlannerWindow::OnKeyDown(const FGeometry& MyGeometry, const FKeyEvent
 		return HandleClose();
 	}
 	return SCompoundWidget::OnKeyDown(MyGeometry, InKeyEvent);
+}
+
+void SSFPPlannerWindow::RefreshBuildProgress()
+{
+	if (GraphPanel.IsValid()) GraphPanel->RefreshCompletionState();
+}
+
+void SSFPPlannerWindow::HandlePipelineSelected(TSharedPtr<FSFPTransportChoice> Choice, ESelectInfo::Type SelectInfo)
+{
+    SelectedPipeline = MoveTemp(Choice);
+    if (SelectInfo != ESelectInfo::Direct)
+        StatusText = SFPLocalization::Select(TEXT("Pipeline geändert – Produktionsplan neu berechnen"),
+            TEXT("Pipeline changed – recalculate the production plan"));
+}
+FText SSFPPlannerWindow::GetSelectedPipelineText() const
+{
+    if (!SelectedPipeline.IsValid() || SelectedPipeline->Tier.ClassPath.IsEmpty())
+        return SFPLocalization::Text(TEXT("Automatisch"));
+    return SFPLocalization::Text(FString::Printf(TEXT("%s · %s m³/min"),
+        *SFPLocalization::Translate(SelectedPipeline->Tier.DisplayName),
+        *FSFPNumberFormatting::Decimal(SelectedPipeline->Tier.CapacityPerMinute, 0)));
 }

@@ -5,6 +5,9 @@
 #include "SFPPlannerHotkey.h"
 #include "SFPPlannerPersistence.h"
 #include "SFPResourceNodeInventory.h"
+#include "SFPBuildChecklist.h"
+#include "SFPBuildScan.h"
+#include "HAL/PlatformTime.h"
 #include "SFPPlannerUI.h"
 
 #include "Engine/Engine.h"
@@ -470,7 +473,17 @@ bool USFPPlannerRemoteCallObject::RequestSharedPlanSave(
 	}
 	const FString CleanName = Name.TrimStartAndEnd();
 	FString PlanJson;
-	if (!FSFPPlannerPersistence::SerializePlan(CleanName, Plan, PlanJson, OutError))
+	FSFPPlanResult SharedDesign = Plan;
+    SharedDesign.BuildProjectId.Empty(); SharedDesign.bBuildProjectStarted = false;
+    SharedDesign.bHasBuildArea = false;
+    SharedDesign.BuildAreaCenter = FVector::ZeroVector;
+    SharedDesign.bBuildListVisible = true;
+    for (auto& Node : SharedDesign.Nodes)
+    {
+        if (FSFPBuildChecklist::Required(Node) > 0)
+        { Node.bCompleted = false; Node.ObservedBuildCount = 0; Node.ManualBuildCorrection = 0; Node.bBuildProgressInitialized = false; Node.bIncludeExistingBuilds = false; }
+    }
+	if (!FSFPPlannerPersistence::SerializePlan(CleanName, SharedDesign, PlanJson, OutError))
 	{
 		return false;
 	}
@@ -1061,4 +1074,40 @@ void USFPPlannerRemoteCallObject::ClientSharedPlanDeleted_Implementation(
 	{
 		FSFPPlannerUI::NotifySharedPlanDeleted(PlayerController, FileName, PlanName, DeletedBy);
 	}
+}
+
+
+bool USFPPlannerRemoteCallObject::RequestBuildCounts(AFGPlayerController* Player, int32 RequestId,
+    const FString& ProjectId, bool bCaptureBaseline, const FVector& Center, float RadiusMeters, const TArray<FSFPBuildQuery>& Queries, FString& Error)
+{
+    if (IsValid(Player) && Player->IsLocalController() && Player->HasAuthority())
+    {
+        const TWeakObjectPtr<AFGPlayerController> WeakPlayer(Player);
+        SFPBuildScan::Start(Player, ProjectId, bCaptureBaseline, Center, RadiusMeters, Queries,
+            [WeakPlayer, RequestId](const TArray<int32>& Counts, const FString& ScanError)
+            { if (WeakPlayer.IsValid()) FSFPBuildChecklist::Receive(WeakPlayer.Get(), RequestId, Counts, ScanError); });
+        return true;
+    }
+    auto* RCO = ResolveForLocalPlayer(Player, Error);
+    if (!RCO) return false;
+    RCO->ServerRequestBuildCounts(RequestId, ProjectId, bCaptureBaseline, Center, RadiusMeters, Queries);
+    return true;
+}
+void USFPPlannerRemoteCallObject::ServerRequestBuildCounts_Implementation(int32 RequestId,
+    const FString& ProjectId, bool bCaptureBaseline, FVector Center, float RadiusMeters, const TArray<FSFPBuildQuery>& Queries)
+{
+    AFGPlayerController* Player = ResolveOwningPlayer();
+    const double Now = FPlatformTime::Seconds();
+    if (!IsValid(Player) || !Player->HasAuthority() || Now - LastBuildScanRequestSeconds < 4.0)
+    { ClientReceiveBuildCounts(RequestId, {}, TEXT("Build scan is not ready.")); return; }
+    LastBuildScanRequestSeconds = Now;
+    const TWeakObjectPtr<USFPPlannerRemoteCallObject> WeakThis(this);
+    SFPBuildScan::Start(Player, ProjectId, bCaptureBaseline, Center, RadiusMeters, Queries,
+        [WeakThis, RequestId](const TArray<int32>& Counts, const FString& Error)
+        { if (WeakThis.IsValid()) WeakThis->ClientReceiveBuildCounts(RequestId, Counts, Error); });
+}
+void USFPPlannerRemoteCallObject::ClientReceiveBuildCounts_Implementation(int32 RequestId,
+    const TArray<int32>& Counts, const FString& Error)
+{
+    if (auto* Player = ResolveOwningLocalPlayer()) FSFPBuildChecklist::Receive(Player, RequestId, Counts, Error);
 }

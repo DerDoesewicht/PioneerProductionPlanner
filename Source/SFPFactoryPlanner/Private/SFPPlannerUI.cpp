@@ -210,6 +210,9 @@ bool FSFPPlannerUI::Close(AFGPlayerController* PlayerController)
 		return false;
 	}
 
+    State->Widget->SavePresentationState();
+    FSlateApplication::Get().DismissAllMenus();
+
 	if (GEngine != nullptr && GEngine->GameViewport != nullptr)
 	{
 		GEngine->GameViewport->RemoveViewportWidgetContent(State->Widget.ToSharedRef());
@@ -314,4 +317,9 @@ void FSFPPlannerUI::NotifySharedPlanDeleted(
 	{
 		Window->NotifySharedPlanDeleted(FileName, PlanName, DeletedBy);
 	}
+}
+
+void FSFPPlannerUI::RefreshBuildProgress(AFGPlayerController* PlayerController)
+{
+	if (const auto Window = FindOpenWindow(PlayerController); Window.IsValid()) Window->RefreshBuildProgress();
 }

@@ -8,16 +8,19 @@
 
 Pioneer Production Planner brings production chains, power planning and a personal build checklist into the game. Set your targets, explore the graph and turn useful by-products into the next production step.
 
-**Version 1.7.3 · German & English interface · Mod reference: `SFPFactoryPlanner`**
+**Version 1.9.1 · UI catalogs for 13 languages · Mod reference: `SFPFactoryPlanner`**
 
-![The redesigned planning interface with multiple production targets](screenshots/1.7.3/planning.png)
+![Planning with production targets and machine settings](screenshots/1.9.1/en/planning.png)
 
-## New in 1.7.3
+## What is new in 1.9.1
 
-- Redesigned interface with a fixed left navigation, consistent controls and a new logo.
-- Change recipes directly from graph machine cards. Inspect ingredients, products and by-products per minute before applying the choice and recalculating.
-- A continuous left-to-right graph with standard or open spacing. Use **Readable** to return to the start at a useful zoom, or **Fit Graph** for the whole factory.
-- Saved personal views and spacing. Recipe changes preserve zoom and focus where possible; a failed calculation keeps the previous plan.
+- Plan maximum production and net power from your own supplied inputs. Enter the number of input lines and their rate; repeated materials are added together.
+- Choose additional production or conversion recipes for a supplied material, such as making extra sulfur from iron ore and SAM. Shared input limits still apply.
+- Set machine clock speeds and custom Somersloop production multipliers, including values such as 3×, 5× or 9× for compatible mods. Balance the required clock across machines, for example 340% as two machines at 170%.
+- Preview and add by-product production or power branches using the remaining shared resource budget.
+- Larger workspace-tab text and a locally saved UI scale selector: Automatic or 100–200%, limited to fit the available window.
+- Interface catalogs for 13 languages, language-aware number formatting and native game item names where available.
+- Optional Platform Expansion Program integration: mineable Raw Biomass, exclusion of disabled vanilla extraction routes and correct handling of research recipes with zero product output. PEP is not required.
 
 ## Plan around your goals
 
@@ -25,7 +28,15 @@ Plan several products together or work from available resource limits. Review ma
 
 Transport settings include belts, lifts and pipelines, with compatible tiers discovered from the running game. Transport figures are planning estimates, not a measurement of routes you have built.
 
-![Resources, construction costs and transport estimates](screenshots/1.7.3/resources.png)
+![Resources, construction costs and transport estimates](screenshots/1.9.1/en/resources.png)
+
+## Tune machines, overclocking and Somersloops
+
+Open a machine card in **Machine Settings** to choose its variant, clock and production amplification. Custom multiplier overrides describe the effective output boost; they do not install Somersloops or alter a machine in the world. Actual clock and boost support depends on the machine and its mod.
+
+Use balanced clocks to distribute the required load evenly instead of running the first machines at the selected maximum and leaving one slower remainder. Production buildings can use supported amplification; power generators can be overclocked but are not Somersloop-amplified.
+
+![Machine overview with planned buildings, clocks and power](screenshots/1.9.1/en/machines.png)
 
 ## Understand every production step
 
@@ -33,9 +44,9 @@ Follow material flows from left to right, zoom into machine cards and arrange th
 
 Applying a recipe creates a manual override for that product throughout the plan and recalculates the production chain.
 
-![Left-to-right overview of a production graph](screenshots/1.7.3/graph-overview.png)
+![Left-to-right overview of a production graph](screenshots/1.9.1/en/graph-overview.png)
 
-![Detailed machine card with material rates, machine count and power](screenshots/1.7.3/graph-detail.png)
+![Detailed machine card with material rates, machine count and power](screenshots/1.9.1/en/graph-detail.png)
 
 ## Give by-products a purpose
 
@@ -43,9 +54,9 @@ Select a by-product in the graph or open the by-products section to explore comp
 
 Proposals and added processing branches are visually separated so you can distinguish the original production chain from its extensions.
 
-![Clickable processing suggestion beside a by-product](screenshots/1.7.3/byproduct-suggestions.png)
+![Clickable processing suggestion beside a by-product](screenshots/1.9.1/en/byproduct-suggestions.png)
 
-![Added by-product processing branch beside the main graph](screenshots/1.7.3/byproduct-processing.png)
+![By-product processing suggestions in the dedicated list](screenshots/1.9.1/en/byproduct-list.png)
 
 Added branches are changed through the by-product selection; their graph recipe dialog is for inspection. **Recalculating the main plan replaces appended branches.** Named saved plans preserve the branches they contain.
 
@@ -53,7 +64,13 @@ Added branches are changed through the by-product selection; their graph recipe 
 
 Choose generators and fuels, set the desired net output and reserve, or use the factory's calculated demand. Include the fuel production chain and its own consumption, and calculate the maximum possible net power for the selected constraints.
 
-![Power planning with generator, fuel and net output settings](screenshots/1.7.3/power-planning.png)
+![Power planning with generator, fuel and net output settings](screenshots/1.9.1/en/power-planning.png)
+
+## Calculate from the inputs you actually have
+
+For power planning, enable **Maximum from my available inputs**, add raw materials or finished fuel and enter lines × rate per minute. Choose the generator, fuel and recipe configuration, then calculate. The result shows used and remaining amounts and the most constrained input.
+
+Inputs are treated as already delivered: their upstream extraction is not charged again. Fuel production and its own power consumption are included when needed, along with your reserve. Additional external raw materials require the separate opt-in setting and are listed separately. The maximum applies to your selected recipe configuration; it is not an exhaustive optimization over every possible recipe combination.
 
 ## Build at your own pace
 
@@ -63,7 +80,9 @@ Load or calculate a plan whenever you like. **Start the build project at the act
 
 Build progress belongs to each player, including when a plan design is shared. Machine detection counts buildings; clock and amplification settings remain instructions to configure yourself.
 
-![Personal build list with area detection and manual progress controls](screenshots/1.7.3/build-list.png)
+![Personal build list with area detection and manual progress controls](screenshots/1.9.1/en/build-list.png)
+
+![Build checklist HUD while constructing the factory](screenshots/1.9.1/en/build-hud.png)
 
 ## Getting started
 
@@ -75,14 +94,31 @@ Build progress belongs to each player, including when a plan design is shared. M
 
 **New Project** resets the current working plan so you can start again. Named saved plans and shared plans remain available.
 
+## Resource nodes and extraction
+
+Review the available impure, normal and pure nodes in the extraction settings. Occupied nodes are excluded unless you enable **Include already occupied sources**. You can also limit each purity manually. Recalculate after changing these settings. An external-supply entry in the graph means the plan still needs material delivered from outside its planned extraction.
+
+Final-product rates describe what the factory should deliver. To limit what the factory can consume instead, enable **Plan from available inputs** and enter the available materials there.
+
 ## Compatibility and support
 
-Recipes and compatible machine data are read from the running game. The screenshots include modded content, including Satisfactory Plus; those items are examples and are not required for every plan. Support depends on the data exposed by each mod, and mod-provided item names may retain their original language.
+Recipes and compatible machine data are read from the running game. The screenshots show examples from an active game. Installed mods may add other recipes and machines; they are not required for every plan. Support depends on the data exposed by each mod, and mod-provided item names may retain their original language.
 
-For multiplayer, clients and server must all use **1.7.3**. Plan designs can be shared while personal views and build progress stay with each player.
+For multiplayer, clients and server must use matching **1.9.1** packages. Plan designs can be shared while personal views and build progress stay with each player.
+
+The UI follows the game language: English, German, French, Italian, Spanish (Spain), Japanese, Korean, Polish, Portuguese (Brazil), Russian, Simplified Chinese, Traditional Chinese and Ukrainian. Reopen the planner after changing language. Other mods must supply their own localized item names.
+
+PEP support is optional and targets the production data inspected in PEP 1.1.5. Its science research progress, kiosk tasks and map systems remain controlled by PEP; they are not a separate research-planning mode. Installed mod combinations and session settings can change the available data.
+
+Use `/sfpplanner export` when reporting missing recipes or machines. The chat message gives the generated JSON location.
 
 Found a problem? [Open an issue](https://github.com/DerDoesewicht/PioneerProductionPlanner/issues) with the mod version, installed mods, reproduction steps and a screenshot or log where useful.
 
 ## Development
 
 Development used AI assistance. The new logo was generated with AI. The screenshots show the in-game interface.
+
+
+## Build from source
+
+See [BUILDING.md](BUILDING.md) for Windows/Alpakit packaging and the standalone logic tests. See [CHANGELOG.md](CHANGELOG.md) for changes.

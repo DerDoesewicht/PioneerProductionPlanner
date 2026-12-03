@@ -51,7 +51,8 @@ public:
 		const FString& SelectedConveyorClassPath = FString(),
 		const FString& SelectedConveyorLiftClassPath = FString(),
 		const TMap<FString, FSFPMachinePlanSettings>& MachineSettings = TMap<FString, FSFPMachinePlanSettings>(),
-		const TMap<FString, FSFPResourceSourceMix>& ResourceSourceMixes = TMap<FString, FSFPResourceSourceMix>()) const;
+		const TMap<FString, FSFPResourceSourceMix>& ResourceSourceMixes = TMap<FString, FSFPResourceSourceMix>(),
+        const FString& SelectedPipelineClassPath = FString()) const;
 
 	/** Solves all end products in one shared graph so common intermediate production is merged. */
 	FSFPPlanResult Solve(
@@ -64,12 +65,39 @@ public:
 		const TMap<FString, double>& SuppliedInputs = TMap<FString, double>(),
 		bool bEnforceSupplyLimits = true,
 		const TMap<FString, FSFPMachinePlanSettings>& MachineSettings = TMap<FString, FSFPMachinePlanSettings>(),
-		const TMap<FString, FSFPResourceSourceMix>& ResourceSourceMixes = TMap<FString, FSFPResourceSourceMix>()) const;
+		const TMap<FString, FSFPResourceSourceMix>& ResourceSourceMixes = TMap<FString, FSFPResourceSourceMix>(),
+        const FString& SelectedPipelineClassPath = FString()) const;
 
 	/** Builds generator, fuel, supplemental-resource and complete upstream production chains. */
 	FSFPPlanResult SolvePower(const FSFPPowerPlanRequest& Request) const;
 
+    TArray<FSFPByproductSuggestion> SuggestByproducts(const FSFPPlanResult& Base) const;
+    bool PreviewByproduct(const FSFPPlanResult& Base, const FSFPByproductSuggestion& Suggestion,
+        FSFPPlanResult& Extension, FString& Error) const;
+    bool CanPowerByproduct(const FSFPByproductSuggestion& Suggestion) const;
+    bool PreviewByproductPower(const FSFPPlanResult& Base, const FSFPByproductSuggestion& Suggestion,
+        FSFPPlanResult& Extension, FString& Error) const;
+    bool ApplyByproduct(const FSFPPlanResult& Base, const FSFPPlanResult& Extension,
+        FSFPPlanResult& Combined, FString& Error) const;
+
 private:
+	int32 DefaultPotentialShardSlots = INDEX_NONE;
+
+	FSFPPlanResult SolveInternal(
+		const TArray<FSFPPlanTarget>& Targets,
+		bool bOnlyAvailableRecipes,
+		const TMap<FString, FString>& RecipeOverrides,
+		double EstimatedConnectionLengthMeters,
+		const FString& SelectedConveyorClassPath,
+		const FString& SelectedConveyorLiftClassPath,
+		const TMap<FString, double>& SuppliedInputs,
+		bool bEnforceSupplyLimits,
+		const TMap<FString, FSFPMachinePlanSettings>& MachineSettings,
+		const TMap<FString, FSFPResourceSourceMix>& ResourceSourceMixes,
+        const FString& SelectedPipelineClassPath,
+        const TMap<FString, FString>& AutomaticRecipes,
+        const TMap<FString, double>& AutomaticLimits, bool bConsiderCoProducts) const;
+    FSFPPlanResult PreferCoProductRecipes(const FSFPPlanResult& Base) const;
 	bool bMinerDiagnostics = false;
 	TArray<FString> MinerDiagnostics;
 	struct FSolveContext;
@@ -120,7 +148,7 @@ private:
 		const TArray<TSubclassOf<UFGRecipe>>& AllRecipes,
 		AFGRecipeManager* RecipeManager);
 	void BuildRoutingInfrastructure(FSFPPlanResult& Result) const;
-	bool BalanceMaterials(FSFPPlanResult& Result) const;
+	bool BalanceMaterials(FSFPPlanResult& Result, const TMap<FString, double>* AutomaticLimits = nullptr) const;
 	void CompactMaterialGraph(FSFPPlanResult& Result) const;
 	void AddConstructionCosts(FSFPPlanResult& Result) const;
 

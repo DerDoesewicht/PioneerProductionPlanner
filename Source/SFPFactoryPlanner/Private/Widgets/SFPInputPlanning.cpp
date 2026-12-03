@@ -49,7 +49,7 @@ void SSFPPlannerWindow::RefreshSupplyRows()
         SupplyRows->AddSlot().AutoHeight().Padding(0, 3)
         [ SNew(SHorizontalBox)
           + SHorizontalBox::Slot().FillWidth(1)
-          [ SNew(STextBlock).Text(FText::FromString(Supply->DisplayName)) ]
+          [ SNew(STextBlock).Text(FText::FromString(SFPLocalization::GameName(Supply->ItemClassPath,Supply->DisplayName))) ]
           + SHorizontalBox::Slot().AutoWidth()
           [ SNew(SBox).WidthOverride(50)[SNew(SNumericEntryBox<int32>).MinValue(1).MaxValue(1000)
             .Value_Lambda([Supply]() -> TOptional<int32> { return Supply->Lines; })
@@ -112,7 +112,7 @@ TSharedPtr<FSFPPlanResult> SSFPPlannerWindow::SolveAvailableInputs(const TArray<
         }
         if (Trial.IsEmpty()) { auto P = MakeShared<FSFPPlanResult>(); P->bSuccess = true; return P; }
 		return MakeShared<FSFPPlanResult>(Solver->Solve(Trial, bOnlyAvailable, RecipeOverrides,
-			EstimatedConnectionLengthMeters, SelectedConveyor->Tier.ClassPath, SelectedConveyorLift->Tier.ClassPath, Limits, Enforce, MachineSettingsOverrides, BuildEffectiveResourceSourceMixes()));
+			EstimatedConnectionLengthMeters, SelectedConveyor->Tier.ClassPath, SelectedConveyorLift->Tier.ClassPath, Limits, Enforce, MachineSettingsOverrides, BuildEffectiveResourceSourceMixes(), SelectedPipeline.IsValid() ? SelectedPipeline->Tier.ClassPath : FString()));
     };
     // Capacity planning must be driven by the material that is actually
     // withdrawn from the selected input nodes. The solver also has LP supply

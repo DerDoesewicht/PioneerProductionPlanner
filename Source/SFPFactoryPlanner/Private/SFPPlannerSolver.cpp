@@ -1,4 +1,15 @@
 #include "SFPPlannerSolver.h"
+#include "SFPResourcePurity.h"
+#include "SFPProductionBoost.h"
+#include "SFPSupplementedInput.h"
+#include "SFPSlugYield.h"
+#include "SFPFarmingRates.h"
+#include "Engine/GameInstance.h"
+#include "EngineUtils.h"
+#include "UObject/UObjectIterator.h"
+#include "UObject/StructOnScope.h"
+#include "FGBuildableSubsystem.h"
+#include "Resources/FGPowerShardDescriptor.h"
 #include "SFPVariablePower.h"
 #include "Curves/CurveFloat.h"
 #include "Buildables/FGBuildableManufacturerVariablePower.h"
@@ -17,6 +28,7 @@
 #include "Resources/FGResourceDescriptor.h"
 #include "Resources/FGResourceNode.h"
 #include "SFPStandardMinerRates.h"
+#include "SFPPEPCompatibility.h"
 #include "FGRecipe.h"
 #include "FGRecipeManager.h"
 #include "FGSchematic.h"
@@ -33,6 +45,24 @@
 
 namespace
 {
+	// Optional reflected read-only getter. Validate the complete signature and let
+	// UStruct manage array lifetime; never invoke a construction/production event.
+	bool FarmingObjectArray(UObject* Object, const TCHAR* Name, TArray<UObject*>& Out)
+	{
+		if (!IsValid(Object)) return false;
+		UFunction* Function = Object->FindFunction(FName(Name));
+		if (!Function || Function->NumParms != 1) return false;
+		const FArrayProperty* Return = FindFProperty<FArrayProperty>(Function, TEXT("ReturnValue"));
+		const FObjectPropertyBase* Inner = Return ? CastField<FObjectPropertyBase>(Return->Inner) : nullptr;
+		if (!Inner || !Return->HasAnyPropertyFlags(CPF_ReturnParm)) return false;
+		FStructOnScope Params(Function);
+		Object->ProcessEvent(Function, Params.GetStructMemory());
+		FScriptArrayHelper Array(Return, Return->ContainerPtrToValuePtr<void>(Params.GetStructMemory()));
+		for (int32 I = 0; I < Array.Num(); ++I)
+			if (UObject* Value = Inner->GetObjectPropertyValue(Array.GetRawPtr(I)); IsValid(Value)) Out.AddUnique(Value);
+		return true;
+	}
+
 	constexpr int32 ModularMinerBeltOutputs = 2;
 	constexpr int32 MaxPlannerDepth = 40;
 	constexpr int32 MaxPlannerNodes = 1200;
@@ -140,6 +170,15 @@ namespace
 		return IsValid(BuildableClass) ? BuildableClass->GetName() : TEXT("Unbekannte Maschine");
 	}
 
+	bool IsDisabledPEPExtractorRecipe(const TSubclassOf<UFGRecipe>& RecipeClass)
+	{
+		if (!IsValid(RecipeClass.Get()) || !RecipeClass->IsChildOf(UFGRecipe::StaticClass())) return false;
+		return SFPPEPCompatibility::DisabledExtractor(
+			FModuleManager::Get().IsModuleLoaded(TEXT("PEP_Mod")),
+			TCHAR_TO_UTF8(*RecipeClass->GetPathName()),
+			!UFGRecipe::GetProducedIn(RecipeClass).IsEmpty());
+	}
+
 	UClass* SafeBuildableClassFromRecipe(const TSubclassOf<UFGRecipe>& RecipeClass)
 	{
 		UClass* RawRecipeClass = RecipeClass.Get();
@@ -147,7 +186,7 @@ namespace
 			&& RawRecipeClass->IsChildOf(UFGRecipe::StaticClass())
 			? Cast<UFGRecipe>(RawRecipeClass->GetDefaultObject())
 			: nullptr;
-		if (!IsValid(RecipeCDO))
+		if (!IsValid(RecipeCDO) || IsDisabledPEPExtractorRecipe(RecipeClass))
 		{
 			return nullptr;
 		}
@@ -190,6 +229,7 @@ namespace
 	{
 		OutDescriptorPath.Reset();
 		OutDerivedBuildablePath.Reset();
+		if (IsDisabledPEPExtractorRecipe(RecipeClass)) return nullptr;
 		UClass* RawRecipeClass = RecipeClass.Get();
 		const UFGRecipe* RecipeCDO = IsValid(RawRecipeClass)
 			&& RawRecipeClass->IsChildOf(UFGRecipe::StaticClass())
@@ -619,7 +659,7 @@ namespace
 		return INDEX_NONE;
 	}
 
-	FSFPMachineRuntimeConfig ReadMachineRuntimeConfig(const UObject* MachineCDO, UClass* MachineClass)
+	FSFPMachineRuntimeConfig ReadMachineRuntimeConfig(const UObject* MachineCDO, UClass* MachineClass, int32 DefaultShardSlots)
 	{
 		FSFPMachineRuntimeConfig Config;
 		if (!IsValid(MachineCDO) || !IsValid(MachineClass))
@@ -632,8 +672,21 @@ namespace
 		const double ReflectedMaxPotential = FMath::Max(
 			ReflectedNumberValue(MachineCDO, MachineClass, TEXT("mMaxPotential"), 1.0),
 			ReflectedNumberValue(MachineCDO, MachineClass, TEXT("mMaxDefaultPotential"), 1.0));
-		Config.bRuntimeMaxPotentialKnown = FMath::IsFinite(ReflectedMaxPotential) && ReflectedMaxPotential > 1.0 + KINDA_SMALL_NUMBER;
-		Config.MaxPotential = Config.bRuntimeMaxPotentialKnown ? ReflectedMaxPotential : 1.0;
+		// mMaxPotential excludes installed shards. Read the active world's
+		// default slot count, respecting per-building overrides, and the loaded
+		// standard shard descriptor (including mod patches to its bonus).
+		const bool HasShardInventory = ReflectedBoolValue(MachineCDO, MachineClass, TEXT("mHasInventoryPotential"), false);
+		const bool OverrideSlots = ReflectedBoolValue(MachineCDO, MachineClass, TEXT("mOverridePotentialShardSlots"), false);
+		const double Slots = OverrideSlots
+			? ReflectedNumberValue(MachineCDO, MachineClass, TEXT("mPotentialShardSlots"), -1.0)
+			: static_cast<double>(DefaultShardSlots);
+		UClass* ShardClass = Config.bCanChangePotential && HasShardInventory
+			? LoadClass<UFGPowerShardDescriptor>(nullptr, TEXT("/Game/FactoryGame/Resource/Environment/Crystal/Desc_CrystalShard.Desc_CrystalShard_C")) : nullptr;
+		const double Bonus = ShardClass ? UFGPowerShardDescriptor::GetBoostValue(ShardClass) : -1.0;
+		const double Maximum = SFPVariablePower::MaximumWithShards(ReflectedMaxPotential,
+			Config.bCanChangePotential && HasShardInventory, Slots, Bonus);
+		Config.bRuntimeMaxPotentialKnown = FMath::IsFinite(Maximum) && Maximum > 1.0 + KINDA_SMALL_NUMBER;
+		Config.MaxPotential = Config.bRuntimeMaxPotentialKnown ? Maximum : 1.0;
 
 		Config.BaseProductionBoost = FMath::Max(0.001, ReflectedNumberValue(
 			MachineCDO, MachineClass, TEXT("mBaseProductionBoost"), 1.0));
@@ -842,6 +895,7 @@ struct FSFPPlannerSolver::FSolveContext
     // Shortest production distance from any user-supplied input. 0 means the supplied item itself.
     TMap<FString, int32> InputDistanceByPath;
 	TMap<UClass*, int32> ProviderNodeByItem;
+    TMap<UClass*, int32> SupplementedSourceByItem;
 	TMap<UClass*, int32> RecipeIndexByItem;
 	TMap<UClass*, int32> CycleNodeByItem;
 	TMap<FString, int32> ByproductNodeByKey;
@@ -926,6 +980,8 @@ bool FSFPPlannerSolver::RefreshIfRecipeAvailabilityChanged(UWorld* World, FStrin
 
 bool FSFPPlannerSolver::Initialize(UWorld* World, FString& OutError)
 {
+	const AFGBuildableSubsystem* BuildableSubsystem = World ? AFGBuildableSubsystem::Get(World) : nullptr;
+	DefaultPotentialShardSlots = IsValid(BuildableSubsystem) ? BuildableSubsystem->mDefaultPotentialShardSlots : INDEX_NONE;
 	Recipes.Reset();
 	RecipesByProduct.Reset();
 	Products.Reset();
@@ -1007,6 +1063,19 @@ bool FSFPPlannerSolver::Initialize(UWorld* World, FString& OutError)
 		bAvailable |= RecipeManager->IsRecipeAvailable(ConstructionRecipe);
 	}
 
+	// FFPlotRecipe bypasses vanilla RecipeManager. Only accept the farming
+	// building's own read-only list in this world; do not unlock the whole catalog.
+	TSet<UClass*> AvailableFarmingRecipes;
+	for (TActorIterator<AFGBuildableFactory> It(World); It; ++It)
+	{
+		if (!IsClassOrParentNamed(It->GetClass(), TEXT("FFFarmingPlot"))) continue;
+		TArray<UObject*> Available;
+		if (!FarmingObjectArray(*It, TEXT("GetAvailableRecipes"), Available)) continue;
+		for (UObject* Object : Available)
+			if (UClass* Class = Cast<UClass>(Object); IsValid(Class) && IsClassOrParentNamed(Class, TEXT("FFPlotRecipe")))
+				AvailableFarmingRecipes.Add(Class);
+	}
+
 	for (const TSubclassOf<UFGRecipe>& RecipeClass : AllRecipes)
 	{
 		UClass* RawRecipeClass = RecipeClass.Get();
@@ -1015,7 +1084,8 @@ bool FSFPPlannerSolver::Initialize(UWorld* World, FString& OutError)
 			continue;
 		}
 		const FString RecipeClassPath = RawRecipeClass->GetPathName();
-		const bool bRecipeAvailable = RecipeManager->IsRecipeAvailable(RecipeClass);
+		const bool bRecipeAvailable = RecipeManager->IsRecipeAvailable(RecipeClass)
+			|| AvailableFarmingRecipes.Contains(RawRecipeClass);
 		KnownRecipeClassPaths.Add(RecipeClassPath);
 		if (bRecipeAvailable)
 		{
@@ -1082,7 +1152,48 @@ bool FSFPPlannerSolver::Initialize(UWorld* World, FString& OutError)
 		Recipe.BasePowerMW = MachineCDO->GetDefaultProducingPowerConsumption();
 		Recipe.PowerExponent = FMath::Max(0.001, ReflectedNumberValue(
 			MachineCDO, MachineClass, TEXT("mPowerConsumptionExponent"), 1.0));
-		Recipe.MachineConfig = ReadMachineRuntimeConfig(MachineCDO, MachineClass);
+		Recipe.MachineConfig = ReadMachineRuntimeConfig(MachineCDO, MachineClass, DefaultPotentialShardSlots);
+		if (IsClassOrParentNamed(RawRecipeClass, TEXT("FFPlotRecipe")))
+		{
+			// Recipes store base growth time. Do not apply a live greenhouse's
+			// speed or assume vanilla overclocking works on RRDL task buildings.
+			Recipe.MachineConfig.bCanChangePotential = false;
+			Recipe.MachineConfig.bCanChangeProductionBoost = false;
+			Recipe.ConfigurationDetail = TEXT("100% | no greenhouse bonus / ohne Gewaechshausbonus");
+			const FArrayProperty* Needs = CastField<FArrayProperty>(RawRecipeClass->FindPropertyByName(TEXT("mNeededPlotTypes")));
+			TSet<FString> RequiredTypes;
+			RequiredTypes.Add(TEXT("FF_PLOT_MOD_Harvester")); // continuous automatic production
+			if (Needs)
+			{
+				FScriptArrayHelper Values(Needs, Needs->ContainerPtrToValuePtr<void>(RecipeCDO));
+				for (int32 I = 0; I < Values.Num(); ++I)
+				{
+					FString Type;
+					Needs->Inner->ExportTextItem_Direct(Type, Values.GetRawPtr(I), nullptr, nullptr, PPF_None);
+					RequiredTypes.Add(Type);
+				}
+			}
+			TArray<FString> SortedTypes = RequiredTypes.Array(); SortedTypes.Sort();
+			for (const FString& Required : SortedTypes)
+			{
+				UClass* Selected = nullptr;
+				for (const auto& Construction : AllRecipes)
+				{
+					UClass* Module = SafeBuildableClassFromRecipe(Construction);
+					if (!IsValid(Module)) continue;
+					const FProperty* TypeProperty = Module->FindPropertyByName(TEXT("mPlotModuleType"));
+					if (!TypeProperty) continue;
+					FString Type;
+					TypeProperty->ExportTextItem_Direct(Type, TypeProperty->ContainerPtrToValuePtr<void>(Module->GetDefaultObject()), nullptr, nullptr, PPF_None);
+					if (Type == Required && (!Selected || (!BuildableAvailability.FindRef(Selected) && BuildableAvailability.FindRef(Module)))) Selected = Module;
+				}
+				if (!Selected) { Recipe.bAvailable = false; continue; }
+				Recipe.AdditionalBuildableClassPaths.AddUnique(Selected->GetPathName());
+				Recipe.bAvailable &= BuildableAvailability.FindRef(Selected);
+				Recipe.BasePowerMW += OptionalBuildablePower(Selected);
+				Recipe.ConfigurationDetail += TEXT(" | ") + SolverBuildableDisplayName(Cast<AFGBuildable>(Selected->GetDefaultObject()), Selected);
+			}
+		}
 		Recipe.bFuelPowered = IsOptionalBurnerManufacturerClass(MachineClass);
 		if (Recipe.bFuelPowered)
 		{
@@ -1142,6 +1253,7 @@ bool FSFPPlannerSolver::Initialize(UWorld* World, FString& OutError)
 
 		for (const FItemAmount& Product : RecipeCDO->GetProducts())
 		{
+			if (!SFPPEPCompatibility::HasProductOutput(Product.Amount)) continue;
 			UClass* ItemClass = Product.ItemClass.Get();
 			if (!IsValid(ItemClass) || !ItemClass->IsChildOf(UFGItemDescriptor::StaticClass()))
 			{
@@ -1241,7 +1353,7 @@ bool FSFPPlannerSolver::Initialize(UWorld* World, FString& OutError)
 			Variant.BasePowerMW = Power;
 			Variant.PowerExponent = FMath::Max(0.001, ReflectedNumberValue(
 				MachineCDO, MachineClass, TEXT("mPowerConsumptionExponent"), 1.0));
-			Variant.MachineConfig = ReadMachineRuntimeConfig(MachineCDO, MachineClass);
+			Variant.MachineConfig = ReadMachineRuntimeConfig(MachineCDO, MachineClass, DefaultPotentialShardSlots);
 			Variant.bFuelPowered = IsOptionalBurnerManufacturerClass(MachineClass);
 			Variant.FuelOptions.Reset();
 			if (Variant.bFuelPowered)
@@ -1289,6 +1401,307 @@ bool FSFPPlannerSolver::Initialize(UWorld* World, FString& OutError)
 			}
 		}
 	}
+
+
+	// RefinedRD owns the active dirt catalog (including S+ overrides). Reading
+	// that catalog avoids choosing a disabled or shadowed asset by load order.
+	{
+		TArray<UObject*> DirtAssets;
+		for (TObjectIterator<UObject> It; It; ++It)
+		{
+			UObject* Object = *It;
+			if (Object->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject)
+				|| Object->GetClass()->GetPathName() != TEXT("/Script/RefinedRDApi.RRDADataAssetSubsystem")
+				|| Object->GetTypedOuter<UGameInstance>() != World->GetGameInstance()) continue;
+			FarmingObjectArray(Object, TEXT("GetAllDirtAssets"), DirtAssets);
+			break;
+		}
+		DirtAssets.Sort([](const UObject& A, const UObject& B) { return A.GetPathName() < B.GetPathName(); });
+		TSet<UClass*> SeenExtractors;
+		for (const auto& Construction : AllRecipes)
+		{
+			UClass* Machine = SafeBuildableClassFromRecipe(Construction);
+			if (!IsValid(Machine) || !IsClassOrParentNamed(Machine, TEXT("FFSeedExtractor")) || SeenExtractors.Contains(Machine)) continue;
+			SeenExtractors.Add(Machine);
+			for (UObject* Data : DirtAssets)
+			{
+				UClass* Dirt = ReflectedClassValue(Data, Data->GetClass(), TEXT("mItem"));
+				const double Seconds = ReflectedNumberValue(Data, Data->GetClass(), TEXT("mExtractionCycleTime"), 0.0);
+				const double Consume = ReflectedNumberValue(Data, Data->GetClass(), TEXT("mDirtConsume"), 0.0);
+				const FArrayProperty* Seeds = CastField<FArrayProperty>(Data->GetClass()->FindPropertyByName(TEXT("mExtractableSeed")));
+				const FStructProperty* Seed = Seeds ? CastField<FStructProperty>(Seeds->Inner) : nullptr;
+				if (!IsValid(Dirt) || !Dirt->IsChildOf(UFGItemDescriptor::StaticClass()) || !Seed
+					|| !SFPFarmingRates::Valid(Seconds, Consume)) continue;
+				FSFPPlannerRecipe Route;
+				Route.ClassPath = TEXT("RRDA.SeedExtraction|") + Machine->GetPathName() + TEXT("|") + Dirt->GetPathName();
+				Route.SourceMount = SolverSourceMountFromPath(Data->GetPathName());
+				Route.MachineClass = Machine;
+				Route.MachineName = SolverBuildableDisplayName(Cast<AFGBuildable>(Machine->GetDefaultObject()), Machine);
+				Route.DisplayName = Route.MachineName + TEXT(": ") + ItemDisplayName(Dirt);
+				Route.DurationSeconds = Seconds;
+				Route.bAvailable = BuildableAvailability.FindRef(Machine);
+				Route.BasePowerMW = OptionalBuildablePower(Machine);
+				Route.MachineConfig = ReadMachineRuntimeConfig(Machine->GetDefaultObject(), Machine, DefaultPotentialShardSlots);
+				Route.MachineConfig.bCanChangePotential = false;
+				Route.MachineConfig.bCanChangeProductionBoost = false;
+				Route.ConfigurationDetail = TEXT("100% | shared seed outputs / gemeinsame Saat-Ausgaben");
+				if (const FStructProperty* Power = CastField<FStructProperty>(Machine->FindPropertyByName(TEXT("mPowerOptions"))))
+					Route.BasePowerMW = ReflectedNumberValue(Power->ContainerPtrToValuePtr<void>(Machine->GetDefaultObject()), Power->Struct, TEXT("mNormalPowerConsume"), Route.BasePowerMW);
+				auto AddAmount = [&](TArray<FSFPPlannerItemRate>& Rates, UClass* Class, double Count)
+				{
+					if (!IsValid(Class) || !Class->IsChildOf(UFGItemDescriptor::StaticClass()) || !SFPFarmingRates::Valid(Seconds, Count)) return false;
+					FSFPPlannerItemRate Item;
+					Item.ItemClass = TSubclassOf<UFGItemDescriptor>(Class);
+					Item.ClassPath = Class->GetPathName(); Item.DisplayName = ItemDisplayName(Class);
+					const double Unit = NormalizeAmount(FItemAmount(Item.ItemClass, 1), Item.Form);
+					Item.RatePerMinute = SFPFarmingRates::PerMinute(Seconds, Count * Unit);
+					for (auto& Existing : Rates) if (Existing.ClassPath == Item.ClassPath) { Existing.RatePerMinute += Item.RatePerMinute; return true; }
+					Rates.Add(Item); return true;
+				};
+				if (!AddAmount(Route.Ingredients, Dirt, Consume)) continue;
+				FScriptArrayHelper Values(Seeds, Seeds->ContainerPtrToValuePtr<void>(Data));
+				bool bValid = Values.Num() > 0;
+				for (int32 I = 0; I < Values.Num(); ++I)
+				{
+					const void* Value = Values.GetRawPtr(I);
+					bValid &= AddAmount(Route.Products, ReflectedClassValue(Value, Seed->Struct, TEXT("ItemClass")),
+						ReflectedNumberValue(Value, Seed->Struct, TEXT("amount"), 0.0));
+				}
+				if (!bValid) continue;
+				const int32 Index = Recipes.Add(MoveTemp(Route));
+				for (const FSFPPlannerItemRate& Product : Recipes[Index].Products)
+				{
+					RecipesByProduct.FindOrAdd(Product.ItemClass.Get()).Add(Index);
+					TSharedPtr<FSFPProductOption>& Option = ProductsByClass.FindOrAdd(Product.ItemClass.Get());
+					if (!Option.IsValid())
+					{
+						Option = MakeShared<FSFPProductOption>(); Option->ItemClass = Product.ItemClass;
+						Option->ClassPath = Product.ClassPath; Option->DisplayName = Product.DisplayName;
+						Option->Form = Product.Form; Option->SourceMount = SolverSourceMountFromPath(Product.ClassPath);
+					}
+					++Option->RecipeCount; Option->bHasAvailableRecipe |= Recipes[Index].bAvailable;
+				}
+			}
+		}
+	}
+
+	// Optional KLib slug production: runtime DataAssets, no KLib build dependency.
+	// Homogeneous two-slot terraria only; cross-species breeding is not inferred.
+	{
+		UClass* Hatchery = nullptr;
+		UClass* Breeder = nullptr;
+		UClass* Incubator = nullptr;
+		UClass* Tank = nullptr;
+		UClass* TimeModule = nullptr;
+		UClass* TemperatureModule = nullptr;
+		UClass* HumidityModule = nullptr;
+		for (const TSubclassOf<UFGRecipe>& Construction : AllRecipes)
+		{
+			UClass* Class = SafeBuildableClassFromRecipe(Construction);
+			if (!IsValid(Class)) continue;
+			if (IsClassOrParentNamed(Class, TEXT("KLBuildableSlugHatching"))) Hatchery = Class;
+			if (IsClassOrParentNamed(Class, TEXT("KLBuildableSlugBreeder"))) Breeder = Class;
+			if (Class->GetName() == TEXT("Build_Hatchery_Small_Module_C")) Incubator = Class;
+			if (Class->GetName() == TEXT("Build_Hatchery_Tank_Module_C")) Tank = Class;
+			if (Class->GetName() == TEXT("Build_Hatchery_Night_Module_C")) TimeModule = Class;
+			if (Class->GetName() == TEXT("Build_Hatchery_Temperature_Module_C")) TemperatureModule = Class;
+			if (Class->GetName() == TEXT("Build_Hatchery_Humidity_Module_C")) HumidityModule = Class;
+		}
+		if (IsValid(Hatchery) && IsValid(Breeder) && IsValid(Incubator))
+		{
+			FARFilter SlugFilter;
+			SlugFilter.ClassPaths.Add(FTopLevelAssetPath(FName(TEXT("/Script/KAPI")), FName(TEXT("KAPISugHatchingData"))));
+			SlugFilter.bRecursiveClasses = true;
+			TArray<FAssetData> SlugAssets;
+			FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry")).Get().GetAssets(SlugFilter, SlugAssets);
+			SlugAssets.Sort([](const FAssetData& A, const FAssetData& B) { return A.PackageName.LexicalLess(B.PackageName); });
+			TMap<UClass*, UObject*> DataBySlug;
+			TMap<UClass*, double> PriorityBySlug;
+			for (const FAssetData& Asset : SlugAssets)
+			{
+				UObject* Data = Asset.GetAsset();
+				if (!IsValid(Data) || ReflectedBoolValue(Data, Data->GetClass(), TEXT("mIsDisabled"), false)) continue;
+				UClass* Slug = ReflectedClassValue(Data, Data->GetClass(), TEXT("mSlug"));
+				if (!IsValid(Slug)) continue;
+				// Ask KAPI's own predicate, including disabled tags / mod-specific overrides.
+                UFunction* Enabled = Data->FindFunction(TEXT("IsEnabled"));
+                if (!Enabled) continue;
+                FObjectPropertyBase* AssetParam = FindFProperty<FObjectPropertyBase>(Enabled, TEXT("Asset"));
+                FObjectPropertyBase* WorldParam = FindFProperty<FObjectPropertyBase>(Enabled, TEXT("WorldContextObject"));
+                FBoolProperty* ReturnParam = FindFProperty<FBoolProperty>(Enabled, TEXT("ReturnValue"));
+                if (!AssetParam || !WorldParam || !ReturnParam) continue;
+                TArray<uint8> Params; Params.SetNumZeroed(Enabled->ParmsSize);
+                AssetParam->SetObjectPropertyValue_InContainer(Params.GetData(), Data);
+                WorldParam->SetObjectPropertyValue_InContainer(Params.GetData(), World);
+                Data->ProcessEvent(Enabled, Params.GetData());
+                if (!ReturnParam->GetPropertyValue_InContainer(Params.GetData())) continue;
+                const double Priority = ReflectedNumberValue(Data, Data->GetClass(), TEXT("mPriority"), 0.0);
+				if (!DataBySlug.Contains(Slug) || Priority > PriorityBySlug.FindRef(Slug))
+				{
+					DataBySlug.Add(Slug, Data); PriorityBySlug.Add(Slug, Priority);
+				}
+			}
+			auto AddRate = [&](TArray<FSFPPlannerItemRate>& Rates, UClass* Class, double Rate)
+			{
+				if (!IsValid(Class) || !Class->IsChildOf(UFGItemDescriptor::StaticClass()) || !FMath::IsFinite(Rate) || Rate <= 0.0) return;
+				for (FSFPPlannerItemRate& Existing : Rates)
+					if (Existing.ItemClass.Get() == Class) { Existing.RatePerMinute += Rate; return; }
+				FSFPPlannerItemRate Item;
+				Item.ItemClass = TSubclassOf<UFGItemDescriptor>(Class);
+				Item.ClassPath = Class->GetPathName(); Item.DisplayName = ItemDisplayName(Class);
+				NormalizeAmount(FItemAmount(Item.ItemClass, 1), Item.Form);
+				Item.RatePerMinute = Rate; Rates.Add(Item);
+			};
+			auto MakeRoute = [&](UClass* Machine, UObject* Data, const TCHAR* Kind)
+			{
+				FSFPPlannerRecipe Route;
+				Route.ClassPath = FString::Printf(TEXT("KAPI.Slug%s|%s"), Kind, *Data->GetPathName());
+				Route.SourceMount = TEXT("KLib"); Route.MachineClass = Machine;
+				Route.MachineName = SolverBuildableDisplayName(Cast<AFGBuildable>(Machine->GetDefaultObject()), Machine);
+				Route.bAvailable = BuildableAvailability.FindRef(Machine);
+				Route.BasePowerMW = OptionalBuildablePower(Machine);
+				Route.MachineConfig = ReadMachineRuntimeConfig(Machine->GetDefaultObject(), Machine, DefaultPotentialShardSlots);
+				// KLib has its own overclock interface. Until its limits are verified,
+				// use a true 100% machine rather than pretend vanilla shards apply.
+				Route.MachineConfig.bCanChangePotential = false;
+				Route.MachineConfig.bCanChangeProductionBoost = false;
+				Route.PowerExponent = 1.321929;
+				const FStructProperty* Power = CastField<FStructProperty>(Machine->FindPropertyByName(TEXT("mPowerOptions")));
+				if (Power)
+				{
+					const void* Values = Power->ContainerPtrToValuePtr<void>(Machine->GetDefaultObject());
+					Route.BasePowerMW = ReflectedNumberValue(Values, Power->Struct, TEXT("mNormalPowerConsume"), Route.BasePowerMW);
+					Route.PowerExponent = ReflectedNumberValue(Values, Power->Struct, TEXT("mPowerConsumptionExponent"), Route.PowerExponent);
+				}
+				return Route;
+			};
+			auto ModulePower = [&](UClass* Module)
+            {
+                const UObject* CDO = Module->GetDefaultObject();
+                double Power = OptionalBuildablePower(Module);
+                if (const FStructProperty* Options = CastField<FStructProperty>(Module->FindPropertyByName(TEXT("mPowerOptions"))))
+                    Power = FMath::Max(Power, ReflectedNumberValue(Options->ContainerPtrToValuePtr<void>(CDO), Options->Struct, TEXT("mNormalPowerConsume"), 0.0));
+                return FMath::Max(Power, ReflectedNumberValue(CDO, Module, TEXT("mPowerConsumption"), 0.0));
+            };
+            auto AddConditionModules = [&](FSFPPlannerRecipe& Route, UClass* Module, const TCHAR* Field, double Ambient, double Min, double Max)
+            {
+                if (Min > Max) return false;
+                if (Ambient >= Min && Ambient <= Max) return true;
+                if (!IsValid(Module)) return false;
+                const FStructProperty* Stats = CastField<FStructProperty>(Module->FindPropertyByName(FName(Field)));
+                if (!Stats) return false;
+                const void* Values = Stats->ContainerPtrToValuePtr<void>(Module->GetDefaultObject());
+                const double Delta = (Min + Max) * 0.5 - Ambient;
+                const double Limit = ReflectedNumberValue(Values, Stats->Struct, Delta > 0.0 ? TEXT("mMax") : TEXT("mMin"), 0.0);
+                if (Delta * Limit <= 0.0) return false;
+                const int32 Count = FMath::CeilToInt(Delta / Limit);
+                if (Count > 8) return false;
+                for (int32 I = 0; I < Count; ++I) Route.AdditionalBuildableClassPaths.Add(Module->GetPathName());
+                Route.BasePowerMW += Count * ModulePower(Module);
+                Route.bAvailable &= BuildableAvailability.FindRef(Module);
+                Route.ConfigurationDetail += FString::Printf(TEXT(" | %d x %s: %+.2f"), Count, Field, Delta / Count);
+                return true;
+            };
+            auto Register = [&](FSFPPlannerRecipe Route)
+			{
+				if (Route.Products.IsEmpty()) return;
+				const int32 Index = Recipes.Add(MoveTemp(Route));
+				for (const FSFPPlannerItemRate& Product : Recipes[Index].Products)
+				{
+					UClass* Class = Product.ItemClass.Get(); RecipesByProduct.FindOrAdd(Class).Add(Index);
+					TSharedPtr<FSFPProductOption>& Option = ProductsByClass.FindOrAdd(Class);
+					if (!Option.IsValid())
+					{
+						Option = MakeShared<FSFPProductOption>(); Option->ItemClass = Product.ItemClass;
+						Option->ClassPath = Product.ClassPath; Option->DisplayName = Product.DisplayName;
+						Option->Form = Product.Form; Option->SourceMount = TEXT("KLib");
+					}
+					++Option->RecipeCount; Option->bHasAvailableRecipe |= Recipes[Index].bAvailable;
+				}
+			};
+			for (const FAssetData& Asset : SlugAssets)
+			{
+				UObject* Data = Asset.GetAsset(); if (!IsValid(Data)) continue;
+				UClass* Slug = ReflectedClassValue(Data, Data->GetClass(), TEXT("mSlug"));
+				if (!IsValid(Slug) || DataBySlug.FindRef(Slug) != Data) continue;
+				UClass* Egg = ReflectedClassValue(Data, Data->GetClass(), TEXT("mEgg"));
+				UClass* Food = ReflectedClassValue(Data, Data->GetClass(), TEXT("mRequiredFood"));
+				auto N = [&](const TCHAR* Name) { return ReflectedNumberValue(Data, Data->GetClass(), FName(Name), -1.0); };
+				const double HatchTime = N(TEXT("mHatchDuration"));
+				const double BreedTime = N(TEXT("mBreedingTime"));
+				const double EggCount = N(TEXT("mProductionCountEggs"));
+				const double Life = N(TEXT("mDieTime"));
+				const double FoodTime = N(TEXT("mFoodDuration"));
+				const double FoodCount = N(TEXT("mFoodConsumePerCycle"));
+				if (!IsValid(Egg) || !IsValid(Food) || HatchTime <= 0.0 || BreedTime <= 0.0 || EggCount <= 0.0 || Life <= 0.0 || FoodTime <= 0.0 || FoodCount < 0.0) continue;
+				const FString Conditions = FString::Printf(TEXT("%.1f-%.1f C | %.0f-%.0f%% RH | 100%%"),
+					N(TEXT("mMinHeat")), N(TEXT("mMaxHeat")), N(TEXT("mMinHumidity"))*100.0, N(TEXT("mMaxHumidity"))*100.0);
+				FSFPPlannerRecipe Hatch = MakeRoute(Hatchery, Data, TEXT("Hatch"));
+				Hatch.DisplayName = FString::Printf(TEXT("Slug Hatchery: %s (mean / Mittelwert)"), *ItemDisplayName(Egg));
+				Hatch.DurationSeconds = HatchTime;
+                Hatch.BasePowerMW = FMath::Max(0.0, N(TEXT("mPowerConsume")))
+                    + ReflectedNumberValue(Hatchery->GetDefaultObject(), Hatchery, TEXT("mPowerConsumption"), Hatch.BasePowerMW);
+				Hatch.ConfigurationDetail = Conditions + TEXT(" | Incubator; random yield / Zufallsertrag; keep all outputs clear / alle Ausgaenge freihalten");
+				if (!AddConditionModules(Hatch, TemperatureModule, TEXT("mTemperature"), 25.0, N(TEXT("mMinHeat")), N(TEXT("mMaxHeat")))
+                    || !AddConditionModules(Hatch, HumidityModule, TEXT("mHumidity"), 0.5, N(TEXT("mMinHumidity")), N(TEXT("mMaxHumidity")))) continue;
+                Hatch.AdditionalBuildableClassPaths.Add(Incubator->GetPathName());
+				Hatch.bAvailable &= BuildableAvailability.FindRef(Incubator);
+				Hatch.BasePowerMW += ModulePower(Incubator);
+				const double EggsConsumed = ReflectedNumberValue(Hatchery->GetDefaultObject(), Hatchery, TEXT("mEggsToConsume"), 1.0);
+				AddRate(Hatch.Ingredients, Egg, EggsConsumed * 60.0 / HatchTime);
+				if (const FProperty* Day = Data->GetClass()->FindPropertyByName(TEXT("mDayTime")))
+				{
+					FString DayValue; Day->ExportTextItem_Direct(DayValue, Day->ContainerPtrToValuePtr<void>(Data), nullptr, Data, PPF_None);
+					Hatch.ConfigurationDetail += TEXT(" | ") + DayValue;
+					if (DayValue == TEXT("NONE")) continue;
+					if (DayValue != TEXT("Any"))
+					{
+						if (!IsValid(TimeModule)) continue;
+						Hatch.AdditionalBuildableClassPaths.Add(TimeModule->GetPathName());
+						Hatch.bAvailable &= BuildableAvailability.FindRef(TimeModule);
+						Hatch.BasePowerMW += ModulePower(TimeModule);
+					}
+				}
+				if (ReflectedBoolValue(Data, Data->GetClass(), TEXT("bRequireFluid"), false))
+				{
+					UClass* Fluid = ReflectedClassValue(Data, Data->GetClass(), TEXT("mFluidClass"));
+					if (!IsValid(Fluid) || !IsValid(Tank) || N(TEXT("mFluidConsumeTime")) <= 0.0 || N(TEXT("mFluidConsume")) < 0.0) continue;
+					FString Form;
+					const double Amount = NormalizeAmount(FItemAmount(TSubclassOf<UFGItemDescriptor>(Fluid), FMath::RoundToInt(N(TEXT("mFluidConsume")))), Form);
+					AddRate(Hatch.Ingredients, Fluid, Amount * 60.0 / N(TEXT("mFluidConsumeTime")));
+					Hatch.AdditionalBuildableClassPaths.Add(Tank->GetPathName());
+					Hatch.bAvailable &= BuildableAvailability.FindRef(Tank);
+					Hatch.BasePowerMW += ModulePower(Tank);
+				}
+				const FArrayProperty* Outcomes = CastField<FArrayProperty>(Data->GetClass()->FindPropertyByName(TEXT("mPossibleSlugs")));
+				const FStructProperty* Outcome = Outcomes ? CastField<FStructProperty>(Outcomes->Inner) : nullptr;
+				if (!Outcome) continue;
+				FScriptArrayHelper Values(Outcomes, Outcomes->ContainerPtrToValuePtr<void>(Data));
+				for (int32 I = 0; I < Values.Num(); ++I)
+				{
+					const void* V = Values.GetRawPtr(I);
+					UClass* Product = ReflectedClassValue(V, Outcome->Struct, TEXT("mSlug"));
+					const double Count = ReflectedNumberValue(V, Outcome->Struct, TEXT("mProductionCount"), 0.0);
+					const double Yield = SFPSlugYield::PerCycle(
+						ReflectedNumberValue(V, Outcome->Struct, TEXT("mProbability"), 0.0),
+						ReflectedNumberValue(V, Outcome->Struct, TEXT("mFixedChanceMultiplier"), 0.0),
+						ReflectedBoolValue(V, Outcome->Struct, TEXT("bShouldUseFixedChance"), false));
+					AddRate(Hatch.Products, Product, Count * Yield * 60.0 / HatchTime);
+				}
+				if (Hatch.Products.IsEmpty()) continue;
+				FSFPPlannerRecipe Breed = MakeRoute(Breeder, Data, TEXT("Breed"));
+				Breed.DisplayName = FString::Printf(TEXT("Slug Terrarium: %s (2 x same species / gleiche Art)"), *ItemDisplayName(Slug));
+				Breed.DurationSeconds = BreedTime;
+				Breed.ConfigurationDetail = Conditions + TEXT(" | Seed: 2 slugs / Startbestand: 2 Schnecken; replacements included / Ersatz eingerechnet");
+				AddRate(Breed.Ingredients, Slug, 2.0 * 60.0 / Life);
+				AddRate(Breed.Ingredients, Food, 2.0 * FoodCount * 60.0 / FoodTime);
+				AddRate(Breed.Products, Egg, 2.0 * EggCount * 60.0 / BreedTime);
+				Register(MoveTemp(Hatch)); Register(MoveTemp(Breed));
+			}
+		}
+	}
+
+	UE_LOG(LogSFPFactoryPlanner, Display, TEXT("Slug planning adapter 1.9.1-PEP-UI-R2 loaded"));
 
 	// Build modular raw routes first. Standard-miner registration can then avoid
 	// mixing Miner Mk.1-3 into a resource selector owned by the modular system.
@@ -2444,7 +2857,7 @@ void FSFPPlannerSolver::BuildStandardMinerCatalog(
 	// Ordinary miners have construction recipes, but no UFGRecipe for extraction.
 	// Use a bounded list of real base-game node resources, never all solid items:
 	// farming soil, seeds, packaged fluids and processing byproducts are not nodes.
-	static const TCHAR* NodeResources[] = {
+	TArray<FString> NodeResources = {
 		TEXT("/Game/FactoryGame/Resource/RawResources/Coal/Desc_Coal.Desc_Coal_C"),
 		TEXT("/Game/FactoryGame/Resource/RawResources/OreIron/Desc_OreIron.Desc_OreIron_C"),
 		TEXT("/Game/FactoryGame/Resource/RawResources/OreCopper/Desc_OreCopper.Desc_OreCopper_C"),
@@ -2456,6 +2869,49 @@ void FSFPPlannerSolver::BuildStandardMinerCatalog(
 		TEXT("/Game/FactoryGame/Resource/RawResources/OreUranium/Desc_OreUranium.Desc_OreUranium_C"),
 		TEXT("/Game/FactoryGame/Resource/RawResources/SAM/Desc_SAM.Desc_SAM_C"),
 	};
+	// PEP ships a mineable Raw Biomass descriptor outside the vanilla resource list.
+	// Discover its node from registered construction recipes; never invent mining
+	// routes for arbitrary solid ingredients or load an absent plugin's assets.
+	TMap<UClass*, uint32> OptionalPurities;
+	TMap<UClass*, uint32> AvailableOptionalPurities;
+	for (const TSubclassOf<UFGRecipe>& ConstructionRecipe : AllRecipes)
+	{
+		UClass* NodeClass = SafeBuildableClassFromRecipe(ConstructionRecipe);
+		if (!IsValid(NodeClass) || !NodeClass->GetPathName().StartsWith(
+			TEXT("/PEP_Mod/BuildableResourceNodes/NodeBuildables/"))) continue;
+		const UObject* NodeCDO = NodeClass->GetDefaultObject();
+		// The buildable is a wrapper. OreNodeClass points at the actual resource
+		// actor, whose ResourceType is separate from the wrapper's Purity setting.
+		UClass* OreNodeClass = ReflectedClassValue(NodeCDO, NodeClass, TEXT("OreNodeClass"));
+		if (!IsValid(OreNodeClass) || !OreNodeClass->IsChildOf(AFGResourceNode::StaticClass())) continue;
+		UClass* Resource = ReflectedClassValue(OreNodeClass->GetDefaultObject(), OreNodeClass, TEXT("ResourceType"));
+		if (!IsValid(Resource) || !Resource->IsChildOf(UFGResourceDescriptor::StaticClass())
+			|| !SFPPEPCompatibility::IsRawBiomass(TCHAR_TO_UTF8(*Resource->GetPathName()))) continue;
+		const FProperty* PurityProperty = NodeClass->FindPropertyByName(TEXT("Purity"));
+		const FEnumProperty* PurityEnum = CastField<FEnumProperty>(PurityProperty);
+		const FNumericProperty* PurityNumber = PurityEnum
+			? PurityEnum->GetUnderlyingProperty() : CastField<FNumericProperty>(PurityProperty);
+		if (!PurityNumber || !PurityNumber->IsInteger()) continue;
+		const int64 RawPurity = PurityNumber->GetSignedIntPropertyValue(
+			PurityProperty->ContainerPtrToValuePtr<void>(NodeCDO));
+		// Validate before casting; never assume native enum ordinals are planner indices.
+		if (RawPurity != static_cast<int64>(EResourcePurity::RP_Inpure)
+			&& RawPurity != static_cast<int64>(EResourcePurity::RP_Normal)
+			&& RawPurity != static_cast<int64>(EResourcePurity::RP_Pure)) continue;
+		const int64 Purity = SFPResourcePurity::ToPlannerIndex(
+			static_cast<EResourcePurity>(RawPurity));
+		if (bMinerDiagnostics) MinerDiagnostics.Add(FString::Printf(
+			TEXT("PEP_NODE resource=%s purity=%lld construction=%s available=%d"),
+			*Resource->GetPathName(), Purity, *ConstructionRecipe->GetPathName(),
+			IsValid(RecipeManager) && RecipeManager->IsRecipeAvailable(ConstructionRecipe) ? 1 : 0));
+		NodeResources.AddUnique(Resource->GetPathName());
+		OptionalPurities.FindOrAdd(Resource) |= 1u << static_cast<uint32>(Purity);
+		if (IsValid(RecipeManager) && RecipeManager->IsRecipeAvailable(ConstructionRecipe))
+			AvailableOptionalPurities.FindOrAdd(Resource) |= 1u << static_cast<uint32>(Purity);
+		UE_LOG(LogSFPFactoryPlanner, Display, TEXT("PEP node route: resource=%s purity=%lld construction=%s available=%d"),
+			*Resource->GetPathName(), Purity, *ConstructionRecipe->GetPathName(),
+			IsValid(RecipeManager) && RecipeManager->IsRecipeAvailable(ConstructionRecipe) ? 1 : 0);
+	}
 	TMap<UClass*, FOptionalBuildableInfo> Miners;
 	auto RegisterStandardMiner = [&Miners](UClass* Class, const bool bAvailable)
 	{
@@ -2681,9 +3137,9 @@ void FSFPPlannerSolver::BuildStandardMinerCatalog(
 		}
 		if (!bSolidAllowed || !bNodeTypeAllowed) { continue; }
 		int32 RoutesForMiner = 0;
-		for (const TCHAR* ResourcePath : NodeResources)
+		for (const FString& ResourcePath : NodeResources)
 		{
-			UClass* ResourceClass = LoadClass<UFGResourceDescriptor>(nullptr, ResourcePath);
+			UClass* ResourceClass = LoadClass<UFGResourceDescriptor>(nullptr, *ResourcePath);
 			if (!IsValid(ResourceClass) || !ResourceClass->IsChildOf(UFGResourceDescriptor::StaticClass())) { continue; }
 			const TArray<int32>* ExistingResourceRoutes = RecipesByProduct.Find(ResourceClass);
 			const bool bHasModularRawRoute = ExistingResourceRoutes != nullptr
@@ -2707,21 +3163,25 @@ void FSFPPlannerSolver::BuildStandardMinerCatalog(
 			if (!SFPStandardMinerRates::Supports(
 				UFGItemDescriptor::GetForm(Descriptor) == EResourceForm::RF_SOLID,
 				bRestricted, Allowed.Contains(ResourceClass))) { continue; }
+			const uint32* OptionalMask = OptionalPurities.Find(ResourceClass);
 			for (int32 Purity = 0; Purity < 3; ++Purity)
 			{
+				if (!SFPPEPCompatibility::AllowPurity(OptionalMask != nullptr,
+					OptionalMask ? *OptionalMask : 0u, Purity)) continue;
 				const double Rate = SFPStandardMinerRates::Rate(Amount, Cycle, Purity);
 				if (Rate <= KINDA_SMALL_NUMBER) { continue; }
 				FSFPPlannerRecipe Recipe;
-				Recipe.ClassPath = FString::Printf(TEXT("SFP.StandardMiner|%s|%s|%d"), *Info.ClassPath, ResourcePath, Purity);
-				Recipe.SourceMount = SolverSourceMountFromPath(Info.ClassPath);
-				Recipe.bAvailable = Info.bAvailable;
+				Recipe.ClassPath = FString::Printf(TEXT("SFP.StandardMiner|%s|%s|%d"), *Info.ClassPath, *ResourcePath, Purity);
+				Recipe.SourceMount = SolverSourceMountFromPath(OptionalMask ? ResourcePath : Info.ClassPath);
+				Recipe.bAvailable = Info.bAvailable && SFPPEPCompatibility::AllowPurity(
+					OptionalMask != nullptr, AvailableOptionalPurities.FindRef(ResourceClass), Purity);
 				Recipe.DurationSeconds = Amount * 60.0 / Rate;
 				Recipe.MachineClass = Info.BuildableClass;
 				Recipe.MachineName = Info.DisplayName;
 				Recipe.BasePowerMW = Info.PowerMW;
 				Recipe.PowerExponent = FMath::Max(0.001, ReflectedNumberValue(
 					CDO, Info.BuildableClass, TEXT("mPowerConsumptionExponent"), 1.0));
-				Recipe.MachineConfig = ReadMachineRuntimeConfig(CDO, Info.BuildableClass);
+				Recipe.MachineConfig = ReadMachineRuntimeConfig(CDO, Info.BuildableClass, DefaultPotentialShardSlots);
 				Recipe.bDirectResourceExtraction = true;
 				Recipe.SourceName = ItemDisplayName(ResourceClass);
 				Recipe.ResourceNodeLabel = PurityNames[Purity];
@@ -2736,6 +3196,7 @@ void FSFPPlannerSolver::BuildStandardMinerCatalog(
 				// Distinct raw-node input pool is handled by the existing material balance.
 				Recipe.Ingredients.Add(Resource);
 				Recipe.Products.Add(Resource);
+				const bool bRouteAvailable = Recipe.bAvailable;
 				RecipesByProduct.FindOrAdd(ResourceClass).Add(Recipes.Add(MoveTemp(Recipe)));
 				TSharedPtr<FSFPProductOption>& Option = ProductsByClass.FindOrAdd(ResourceClass);
 				if (!Option.IsValid())
@@ -2748,7 +3209,7 @@ void FSFPPlannerSolver::BuildStandardMinerCatalog(
 					Option->SourceMount = SolverSourceMountFromPath(Resource.ClassPath);
 				}
 				++Option->RecipeCount;
-				Option->bHasAvailableRecipe |= Info.bAvailable;
+				Option->bHasAvailableRecipe |= bRouteAvailable;
 				++RoutesForMiner;
 				++TotalStandardRoutes;
 			}
@@ -2799,7 +3260,9 @@ void FSFPPlannerSolver::BuildFluidExtractorCatalog(
 			&& (IsClassOrParentNamed(BuildableClass, TEXT("FGBuildableWaterPump"))
 				|| BuildablePath.Contains(TEXT("/MiniExtractor/"), ESearchCase::IgnoreCase));
 		const bool bOilExtractor = BuildablePath.Contains(TEXT("/OilPump/"), ESearchCase::IgnoreCase)
-			|| BuildablePath.Contains(TEXT("OilExtractor"), ESearchCase::IgnoreCase);
+			|| BuildablePath.Contains(TEXT("OilExtractor"), ESearchCase::IgnoreCase)
+            || IsClassOrParentNamed(BuildableClass, TEXT("Build_OilPump_C"))
+            || BuildablePath == TEXT("/PioneerPipelines/Extractors/Build_PPOil1200.Build_PPOil1200_C");
 		if (!IsValid(ExtractorCDO)
 			|| (!bWaterExtractor && !bBioWaterExtractor && !bOilExtractor))
 		{
@@ -2858,7 +3321,9 @@ void FSFPPlannerSolver::BuildFluidExtractorCatalog(
 			&& (IsClassOrParentNamed(Info.BuildableClass, TEXT("FGBuildableWaterPump"))
 				|| Info.ClassPath.Contains(TEXT("/MiniExtractor/"), ESearchCase::IgnoreCase));
 		const bool bOilExtractor = Info.ClassPath.Contains(TEXT("/OilPump/"), ESearchCase::IgnoreCase)
-			|| Info.ClassPath.Contains(TEXT("OilExtractor"), ESearchCase::IgnoreCase);
+			|| Info.ClassPath.Contains(TEXT("OilExtractor"), ESearchCase::IgnoreCase)
+            || IsClassOrParentNamed(Info.BuildableClass, TEXT("Build_OilPump_C"))
+            || Info.ClassPath == TEXT("/PioneerPipelines/Extractors/Build_PPOil1200.Build_PPOil1200_C");
 		// Base-game and compatible modded water pumps may rely on their placement
 		// resource and leave the optional allow-list empty. The canonical water
 		// descriptor is loaded only for that specific class hierarchy. Other
@@ -2955,7 +3420,7 @@ void FSFPPlannerSolver::BuildFluidExtractorCatalog(
 				Recipe.BasePowerMW = Info.PowerMW;
 				Recipe.PowerExponent = FMath::Max(0.001, ReflectedNumberValue(
 					ExtractorCDO, Info.BuildableClass, TEXT("mPowerConsumptionExponent"), 1.0));
-				Recipe.MachineConfig = ReadMachineRuntimeConfig(ExtractorCDO, Info.BuildableClass);
+				Recipe.MachineConfig = ReadMachineRuntimeConfig(ExtractorCDO, Info.BuildableClass, DefaultPotentialShardSlots);
 				Recipe.bDirectResourceExtraction = true;
 				Recipe.SourceName = ItemDisplayName(ResourceClass);
 				Recipe.ResourceNodeLabel = SourceLabel;
@@ -3369,7 +3834,7 @@ void FSFPPlannerSolver::BuildOptionalModularMinerCatalog(
 						Recipe.BasePowerMW = Power;
 						Recipe.PowerExponent = FMath::Max(0.001, ReflectedNumberValue(
 							MinerCDO, Miner.BuildableClass, TEXT("mPowerConsumptionExponent"), 1.0));
-						Recipe.MachineConfig = ReadMachineRuntimeConfig(MinerCDO, Miner.BuildableClass);
+						Recipe.MachineConfig = ReadMachineRuntimeConfig(MinerCDO, Miner.BuildableClass, DefaultPotentialShardSlots);
 						Recipe.AdditionalBuildableClassPaths = ModulePaths;
 						Recipe.bDirectResourceExtraction = true;
 						Recipe.ResourceNodeLabel = Purity.Label;
@@ -3865,7 +4330,7 @@ int32 FSFPPlannerSolver::FindRecipeFor(
 			const bool bSelfExtraction = Recipe.bDirectResourceExtraction
 				&& Recipe.Ingredients.Num() == 1
 				&& Recipe.Ingredients[0].ItemClass.Get() == ItemClass;
-			return bSelfExtraction || ForbiddenIngredients == nullptr
+			return bSelfExtraction || Recipe.ClassPath.StartsWith(TEXT("KAPI.SlugBreed|")) || ForbiddenIngredients == nullptr
 				|| !Recipe.Ingredients.ContainsByPredicate(
 					[ForbiddenIngredients, &Recipe](const FSFPPlannerItemRate& Ingredient)
 					{
@@ -3907,7 +4372,8 @@ int32 FSFPPlannerSolver::FindRecipeFor(
 		const bool bDirectSelfExtraction = Recipe.bDirectResourceExtraction
 			&& Recipe.Ingredients.Num() == 1
 			&& Recipe.Ingredients[0].ItemClass.Get() == ItemClass;
-		if (bContainsForbiddenIngredient && !bDirectSelfExtraction)
+		if (bContainsForbiddenIngredient && !bDirectSelfExtraction
+            && !Recipe.ClassPath.StartsWith(TEXT("KAPI.SlugBreed|")))
 		{
 			continue;
 		}
@@ -3979,7 +4445,7 @@ int32 FSFPPlannerSolver::BuildDemand(
 	UClass* ItemClass,
 	const FString& ItemName,
 	const FString& Form,
-	const double RequiredRate,
+	double RequiredRate,
 	const int32 ConsumerNodeId,
 	const int32 Depth,
 	FSolveContext& Context) const
@@ -4056,7 +4522,34 @@ int32 FSFPPlannerSolver::BuildDemand(
 			false);
 	};
 
-	if (Context.Result.SuppliedInputRates.Contains(ItemClass->GetPathName()))
+    const FString SuppliedPath=ItemClass->GetPathName();
+    const bool bSupplemented=Context.Result.SupplementedInputPaths.Contains(SuppliedPath)
+        && Context.Result.SuppliedInputRates.Contains(SuppliedPath);
+    if(bSupplemented)
+    {
+        const int32* ExistingSource=Context.SupplementedSourceByItem.Find(ItemClass);
+        int32 SourceId=ExistingSource?*ExistingSource:INDEX_NONE;
+        const double AlreadyAllocated=SourceId!=INDEX_NONE?Context.Result.Nodes[SourceId].RatePerMinute:0.0;
+        const auto Split=SFPSupplementedInput::Allocate(RequiredRate,Context.Result.SuppliedInputRates[SuppliedPath],AlreadyAllocated);
+        if(Split.External>0)
+        {
+            if(SourceId==INDEX_NONE)
+            {
+                FSFPPlanNode Source;Source.Id=Context.Result.Nodes.Num();Source.Type=ESFPPlanNodeType::Source;
+                Source.ClassPath=SuppliedPath;Source.Title=ItemName;Source.Depth=Depth;
+                SourceId=Context.Result.Nodes.Add(MoveTemp(Source));
+                Context.SupplementedSourceByItem.Add(ItemClass,SourceId);
+            }
+            Context.Result.Nodes[SourceId].RatePerMinute+=Split.External;
+            AddOrMergeEdge(SourceId,ConsumerNodeId,ItemName,SuppliedPath,Form,Split.External,false);
+        }
+        RequiredRate=Split.Production;
+        if(RequiredRate<=KINDA_SMALL_NUMBER) return SourceId;
+        // Only the residual reaches normal recipe expansion. Its provider is
+        // separate from the delivered source; the LP caps external withdrawals.
+    }
+
+	if (!bSupplemented && Context.Result.SuppliedInputRates.Contains(ItemClass->GetPathName()))
 	{
 		int32 Id;
 		if (const int32* Existing = Context.ProviderNodeByItem.Find(ItemClass))
@@ -4230,9 +4723,12 @@ int32 FSFPPlannerSolver::BuildDemand(
 					{
 						SavedSettings = Context.MachineSettings.Find(BaseRecipe.ClassPath);
 					}
-					const double RequestedClock = SavedSettings != nullptr
-						? FMath::Max(0.001, SavedSettings->ClockPercent / 100.0)
-						: 1.0;
+					const FSFPMachinePlanSettings* Defaults = Context.MachineSettings.Find(FSFPMachinePlanSettings::DefaultsKey());
+					const double RequestedClock = SFPVariablePower::RequestedMachineClock(
+						SavedSettings ? SavedSettings->ClockPercent : 100.0,
+						SavedSettings && SavedSettings->bManualClock,
+						Defaults && Defaults->bAutoOverclock, VariantRecipe.MachineConfig.bCanChangePotential,
+						VariantRecipe.MachineConfig.bRuntimeMaxPotentialKnown, VariantRecipe.MachineConfig.MaxPotential);
 					double ConfiguredClock = VariantRecipe.MachineConfig.bCanChangePotential
 						? FMath::Max(VariantRecipe.MachineConfig.MinPotential, RequestedClock)
 						: 1.0;
@@ -4240,25 +4736,8 @@ int32 FSFPPlannerSolver::BuildDemand(
 						? FMath::Min(VariantRecipe.MachineConfig.MaxPotential, ConfiguredClock)
 						: FMath::Min(10.0, ConfiguredClock);
 
-					int32 SomersloopCount = SavedSettings != nullptr ? FMath::Max(0, SavedSettings->SomersloopCount) : 0;
-					if (!VariantRecipe.MachineConfig.bCanChangeProductionBoost
-						|| VariantRecipe.MachineConfig.ProductionBoostPerSloop <= KINDA_SMALL_NUMBER)
-					{
-						SomersloopCount = 0;
-					}
-					else
-					{
-						SomersloopCount = VariantRecipe.MachineConfig.bRuntimeMaxProductionBoostKnown
-							? FMath::Min(SomersloopCount, VariantRecipe.MachineConfig.MaxSomersloops)
-							: FMath::Min(SomersloopCount, 64);
-					}
-					double ProductionBoost = VariantRecipe.MachineConfig.BaseProductionBoost
-						+ static_cast<double>(SomersloopCount) * VariantRecipe.MachineConfig.ProductionBoostPerSloop;
-					ProductionBoost = FMath::Max(0.001, ProductionBoost);
-					if (VariantRecipe.MachineConfig.bRuntimeMaxProductionBoostKnown)
-					{
-						ProductionBoost = FMath::Min(VariantRecipe.MachineConfig.MaxProductionBoost, ProductionBoost);
-					}
+					const double ProductionBoost = SFPProductionBoost::Resolve(VariantRecipe.MachineConfig,
+						SavedSettings ? *SavedSettings : FSFPMachinePlanSettings());
 
 					const double CapacityPerSource = Product->RatePerMinute * ConfiguredClock * ProductionBoost;
 					CapacityPerSourceByLabel.Add(Variant.Label, CapacityPerSource);
@@ -4516,7 +4995,11 @@ int32 FSFPPlannerSolver::BuildDemand(
 		OperatingSettings = *SavedSettings;
 	}
 
-	double ConfiguredClock = FMath::Max(0.001, OperatingSettings.ClockPercent / 100.0);
+	const FSFPMachinePlanSettings* Defaults = Context.MachineSettings.Find(FSFPMachinePlanSettings::DefaultsKey());
+	double ConfiguredClock = SFPVariablePower::RequestedMachineClock(
+		OperatingSettings.ClockPercent, OperatingSettings.bManualClock,
+		Defaults && Defaults->bAutoOverclock, Recipe.MachineConfig.bCanChangePotential,
+		Recipe.MachineConfig.bRuntimeMaxPotentialKnown, Recipe.MachineConfig.MaxPotential);
 	if (!Recipe.MachineConfig.bCanChangePotential)
 	{
 		ConfiguredClock = 1.0;
@@ -4536,28 +5019,8 @@ int32 FSFPPlannerSolver::BuildDemand(
 		}
 	}
 
-	int32 SomersloopCount = FMath::Max(0, OperatingSettings.SomersloopCount);
-	if (!Recipe.MachineConfig.bCanChangeProductionBoost
-		|| Recipe.MachineConfig.ProductionBoostPerSloop <= KINDA_SMALL_NUMBER)
-	{
-		SomersloopCount = 0;
-	}
-	else if (Recipe.MachineConfig.bRuntimeMaxProductionBoostKnown)
-	{
-		SomersloopCount = FMath::Min(SomersloopCount, Recipe.MachineConfig.MaxSomersloops);
-	}
-	else
-	{
-		SomersloopCount = FMath::Min(SomersloopCount, 64);
-	}
-
-	double ProductionBoost = Recipe.MachineConfig.BaseProductionBoost
-		+ static_cast<double>(SomersloopCount) * Recipe.MachineConfig.ProductionBoostPerSloop;
-	ProductionBoost = FMath::Max(0.001, ProductionBoost);
-	if (Recipe.MachineConfig.bRuntimeMaxProductionBoostKnown)
-	{
-		ProductionBoost = FMath::Min(Recipe.MachineConfig.MaxProductionBoost, ProductionBoost);
-	}
+	const int32 SomersloopCount = SFPProductionBoost::Sloops(Recipe.MachineConfig, OperatingSettings.SomersloopCount);
+	const double ProductionBoost = SFPProductionBoost::Resolve(Recipe.MachineConfig, OperatingSettings);
 
 	// Somersloops amplify products without multiplying recipe inputs. Therefore
 	// target output first becomes an unboosted output-equivalent, then a smaller
@@ -4590,18 +5053,23 @@ int32 FSFPPlannerSolver::BuildDemand(
 	MachineNode.RatePerMinute += RequiredRate;
 	MachineNode.MachineCount += AddedMachineCount;
 	MachineNode.ConfiguredClockPercent = ConfiguredClock * 100.0;
+	MachineNode.AlternativeMaxClockPercent = Recipe.MachineConfig.bCanChangePotential
+		&& Recipe.MachineConfig.bRuntimeMaxPotentialKnown ? Recipe.MachineConfig.MaxPotential * 100.0 : 0.0;
 	MachineNode.SomersloopCount = SomersloopCount;
 	MachineNode.ProductionBoost = ProductionBoost;
+	MachineNode.bOverrideProductionBoost = SFPProductionBoost::UsesOverride(OperatingSettings);
+	MachineNode.bBalanceClocks = OperatingSettings.bBalanceClocks && Recipe.MachineConfig.bCanChangePotential;
 	MachineNode.bFuelPowered = Recipe.bFuelPowered;
 	const double PreviousPower = MachineNode.PowerMW;
-	const double PreviousFuelRate = MachineNode.FuelRatePerMinute;
 	const SFPVariablePower::ConfiguredClocking ClockingResult = SFPVariablePower::ClockedPowerConfigured(
 		Recipe.BasePowerMW,
 		MachineNode.MachineCount,
 		ConfiguredClock,
 		Recipe.PowerExponent,
 		ProductionBoost,
-		Recipe.MachineConfig.ProductionBoostPowerExponent);
+		Recipe.MachineConfig.ProductionBoostPowerExponent,
+		MachineNode.bBalanceClocks, Recipe.MachineConfig.MinPotential);
+	MachineNode.BalancedClockPercent = ClockingResult.BalancedClock * 100.0;
 	MachineNode.PowerMW = ClockingResult.Power;
 	MachineNode.BuiltMachineCount = FMath::Max(1, ClockingResult.BuiltMachines);
 	MachineNode.FullClockMachineCount = FMath::Max(0, ClockingResult.FullClockMachines);
@@ -4645,7 +5113,12 @@ int32 FSFPPlannerSolver::BuildDemand(
 	}
 
 	FString Clocking;
-	if (MachineNode.PartialClockPercent > 0.05)
+	if (MachineNode.BalancedClockPercent > 0.0)
+	{
+		Clocking = FString::Printf(TEXT("%d × %s%%"), MachineNode.BuiltMachineCount,
+			*FSFPNumberFormatting::Decimal(MachineNode.BalancedClockPercent, 3));
+	}
+	else if (MachineNode.PartialClockPercent > 0.05)
 	{
 		Clocking = MachineNode.FullClockMachineCount > 0
 			? FString::Printf(
@@ -4669,7 +5142,9 @@ int32 FSFPPlannerSolver::BuildDemand(
 	const FString ConfigurationLine = Recipe.ConfigurationDetail.IsEmpty()
 		? FString()
 		: FString::Printf(TEXT("\n%s"), *Recipe.ConfigurationDetail);
-	const FString BoostLine = SomersloopCount > 0
+	const FString BoostLine = MachineNode.bOverrideProductionBoost
+		? FString::Printf(TEXT("\nBoost x%s (manual)"), *FSFPNumberFormatting::Decimal(ProductionBoost, 3))
+		: SomersloopCount > 0
 		? FString::Printf(
 			TEXT("\nSomersloops: %d je Maschine | Produktionsverstärkung: %s%%"),
 			SomersloopCount,
@@ -4704,6 +5179,11 @@ int32 FSFPPlannerSolver::BuildDemand(
 	}
 	AddEdgeToConsumer(MachineNodeId);
 
+	// The seed graph only grows. Track exactly what was expanded, including
+	// temporary overestimates when balanced clocking reduces burner power.
+	const double FuelRequestToExpand = Recipe.bFuelPowered && SelectedFuel
+		? FMath::Max(0.0, MachineNode.FuelRatePerMinute - MachineNode.SeedFuelRatePerMinute) : 0.0;
+	if (FuelRequestToExpand > KINDA_SMALL_NUMBER) MachineNode.SeedFuelRatePerMinute += FuelRequestToExpand;
 	Context.RecursionStack.Add(ItemClass);
 	for (const FSFPPlannerItemRate& Ingredient : Recipe.Ingredients)
 	{
@@ -4744,11 +5224,11 @@ int32 FSFPPlannerSolver::BuildDemand(
 		FSFPPlanNode& ResourceNode = Context.Result.Nodes[ResourceNodeId];
 		ResourceNode.Depth = FMath::Max(ResourceNode.Depth, Depth + 1);
 		ResourceNode.RatePerMinute += IngredientRate;
-		ResourceNode.MachineCount = static_cast<double>(MachineNode.BuiltMachineCount);
-		ResourceNode.BuiltMachineCount = MachineNode.BuiltMachineCount;
+		ResourceNode.MachineCount = static_cast<double>(Context.Result.Nodes[MachineNodeId].BuiltMachineCount);
+		ResourceNode.BuiltMachineCount = Context.Result.Nodes[MachineNodeId].BuiltMachineCount;
 		ResourceNode.Detail = FString::Printf(
 			TEXT("%d × %s-Knoten | %s/min Abbauäquivalent"),
-			MachineNode.BuiltMachineCount,
+			Context.Result.Nodes[MachineNodeId].BuiltMachineCount,
 			*Recipe.ResourceNodeLabel,
 			*FSFPNumberFormatting::Decimal(ResourceNode.RatePerMinute));
 		AddOrMergeEdge(
@@ -4763,7 +5243,7 @@ int32 FSFPPlannerSolver::BuildDemand(
 
 	if (Recipe.bFuelPowered && SelectedFuel != nullptr)
 	{
-		const double AddedFuelRate = FMath::Max(0.0, MachineNode.FuelRatePerMinute - PreviousFuelRate);
+		const double AddedFuelRate = FuelRequestToExpand;
 		if (AddedFuelRate > KINDA_SMALL_NUMBER)
 		{
 			BuildDemand(
@@ -4831,6 +5311,7 @@ void FSFPPlannerSolver::AddTransportAdvice(FSFPPlanEdge& Edge, FSFPPlanResult& R
 		for (const FSFPTransportTier& Tier : TransportTiers)
 		{
 			if (Tier.Kind != TEXT("pipe") || Tier.CapacityPerMinute <= 0.0
+                || (!Result.SelectedPipelineClassPath.IsEmpty() && Tier.ClassPath != Result.SelectedPipelineClassPath)
 				|| (Result.bOnlyAvailableRecipes && !Tier.bAvailable))
 			{
 				continue;
@@ -5178,7 +5659,8 @@ FSFPPlanResult FSFPPlannerSolver::Solve(
 	const FString& SelectedConveyorClassPath,
 	const FString& SelectedConveyorLiftClassPath,
 	const TMap<FString, FSFPMachinePlanSettings>& MachineSettings,
-	const TMap<FString, FSFPResourceSourceMix>& ResourceSourceMixes) const
+	const TMap<FString, FSFPResourceSourceMix>& ResourceSourceMixes,
+    const FString& SelectedPipelineClassPath) const
 {
 	FSFPPlanTarget Target;
 	Target.ItemClass = TargetItem;
@@ -5201,7 +5683,8 @@ FSFPPlanResult FSFPPlannerSolver::Solve(
 		TMap<FString, double>(),
 		true,
 		MachineSettings,
-		ResourceSourceMixes);
+		ResourceSourceMixes,
+        SelectedPipelineClassPath);
 }
 
 FSFPPlanResult FSFPPlannerSolver::Solve(
@@ -5214,9 +5697,32 @@ FSFPPlanResult FSFPPlannerSolver::Solve(
 	const TMap<FString, double>& SuppliedInputs,
 	const bool bEnforceSupplyLimits,
 	const TMap<FString, FSFPMachinePlanSettings>& MachineSettings,
-	const TMap<FString, FSFPResourceSourceMix>& ResourceSourceMixes) const
+	const TMap<FString, FSFPResourceSourceMix>& ResourceSourceMixes,
+    const FString& SelectedPipelineClassPath) const
+{
+    return SolveInternal(Targets, bOnlyAvailableRecipes, RecipeOverrides,
+        EstimatedConnectionLengthMeters, SelectedConveyorClassPath, SelectedConveyorLiftClassPath,
+        SuppliedInputs, bEnforceSupplyLimits, MachineSettings, ResourceSourceMixes,
+        SelectedPipelineClassPath, {}, {}, true);
+}
+
+FSFPPlanResult FSFPPlannerSolver::SolveInternal(
+	const TArray<FSFPPlanTarget>& Targets,
+	const bool bOnlyAvailableRecipes,
+	const TMap<FString, FString>& RecipeOverrides,
+	const double EstimatedConnectionLengthMeters,
+	const FString& SelectedConveyorClassPath,
+	const FString& SelectedConveyorLiftClassPath,
+	const TMap<FString, double>& SuppliedInputs,
+	const bool bEnforceSupplyLimits,
+	const TMap<FString, FSFPMachinePlanSettings>& MachineSettings,
+	const TMap<FString, FSFPResourceSourceMix>& ResourceSourceMixes,
+    const FString& SelectedPipelineClassPath,
+    const TMap<FString, FString>& AutomaticRecipes,
+    const TMap<FString, double>& AutomaticLimits, const bool bConsiderCoProducts) const
 {
 	FSolveContext Context;
+    Context.Result.SelectedPipelineClassPath = SelectedPipelineClassPath;
     Context.Result.SuppliedInputRates = SuppliedInputs;
     Context.Result.bEnforceSupplyLimits = bEnforceSupplyLimits;
     // Build a shortest-path map from the user's supplied materials through
@@ -5276,6 +5782,13 @@ FSFPPlanResult FSFPPlannerSolver::Solve(
 
 	Context.bOnlyAvailableRecipes = bOnlyAvailableRecipes;
 	Context.RecipeOverrides = RecipeOverrides;
+	for (const auto& Choice : AutomaticRecipes)
+	{
+		if (!RecipeOverrides.Contains(Choice.Key))
+		{
+			Context.RecipeOverrides.Add(Choice.Key, Choice.Value);
+		}
+	}
 	Context.MachineSettings = MachineSettings;
 	Context.ResourceSourceMixes = ResourceSourceMixes;
 	Context.Result.RecipeOverrides = RecipeOverrides;
@@ -5398,7 +5911,7 @@ FSFPPlanResult FSFPPlannerSolver::Solve(
 	Context.Result.TargetName = Context.Result.Targets.Num() == 1
 		? Context.Result.Targets[0].DisplayName
 		: FString::Printf(TEXT("%d Endprodukte"), Context.Result.Targets.Num());
-	if (!BalanceMaterials(Context.Result)) return Context.Result;
+	if (!BalanceMaterials(Context.Result, &AutomaticLimits)) return Context.Result;
 	CompactMaterialGraph(Context.Result);
 	BuildRoutingInfrastructure(Context.Result);
 	AddConstructionCosts(Context.Result);
@@ -5408,7 +5921,8 @@ FSFPPlanResult FSFPPlannerSolver::Solve(
 	{
 		Context.Result.ErrorMessage = TEXT("Für die Endprodukte konnte kein gemeinsamer Produktionsplan erzeugt werden");
 	}
-	return Context.Result;
+	return bConsiderCoProducts && Context.Result.bSuccess
+        ? PreferCoProductRecipes(Context.Result) : Context.Result;
 }
 
 FSFPPlanResult FSFPPlannerSolver::SolvePower(const FSFPPowerPlanRequest& Request) const
@@ -5528,6 +6042,10 @@ FSFPPlanResult FSFPPlannerSolver::SolvePower(const FSFPPowerPlanRequest& Request
 		OutResult.RecipeOverrides = Request.RecipeOverrides;
 		OutResult.MachineSettings = Request.MachineSettings;
 		OutResult.ResourceSourceMixes = Request.ResourceSourceMixes;
+        OutResult.SelectedPipelineClassPath = Request.SelectedPipelineClassPath;
+        OutResult.SuppliedInputRates = Request.SuppliedInputRates;
+        OutResult.SupplementedInputPaths = Request.SupplementedInputPaths;
+        OutResult.bEnforceSupplyLimits = Request.bEnforceInputLimits;
 		OutResult.bOnlyAvailableRecipes = Request.bOnlyAvailable;
 		OutResult.EstimatedConnectionLengthMeters = FMath::Clamp(
 			Request.EstimatedConnectionLengthMeters,
@@ -5667,6 +6185,50 @@ FSFPPlanResult FSFPPlannerSolver::SolvePower(const FSFPPowerPlanRequest& Request
 		Context.MachineSettings = Request.MachineSettings;
 		Context.ResourceSourceMixes = Request.ResourceSourceMixes;
 		Context.Result = OutResult;
+    // Build a shortest-path map from the user's supplied materials through
+    // primary recipe outputs. A boolean reachability set alone becomes almost
+    // useless in large modpacks because converter/recycling cycles eventually
+    // mark most of the catalog reachable. The distance map lets recipe selection
+    // keep walking toward the actual selected input instead of an external source.
+    for (const auto& Input : Request.SuppliedInputRates)
+    {
+        Context.InputReachablePaths.Add(Input.Key);
+        Context.InputDistanceByPath.Add(Input.Key, 0);
+    }
+    if (!Request.SuppliedInputRates.IsEmpty())
+    for (int32 Pass = 0; Pass < MaxPlannerDepth; ++Pass)
+    {
+        bool Changed = false;
+        for (const FSFPPlannerRecipe& Recipe : Recipes)
+        {
+            if ((Request.bOnlyAvailable && !Recipe.bAvailable) || Recipe.Products.IsEmpty()) continue;
+            UClass* PrimaryProductClass = Recipe.Products[0].ItemClass.Get();
+            if (!IsValid(PrimaryProductClass) || IsAutomaticUnpackagingRoute(Recipe, PrimaryProductClass)) continue;
+            if (Recipe.bDirectResourceExtraction && !Recipe.Ingredients.IsEmpty()
+                && Request.SuppliedInputRates.Contains(Recipe.Ingredients[0].ClassPath)) continue;
+
+            int32 BestIngredientDistance = MAX_int32;
+            for (const FSFPPlannerItemRate& Ingredient : Recipe.Ingredients)
+            {
+                if (const int32* Distance = Context.InputDistanceByPath.Find(Ingredient.ClassPath))
+                {
+                    BestIngredientDistance = FMath::Min(BestIngredientDistance, *Distance);
+                }
+            }
+            if (BestIngredientDistance == MAX_int32) continue;
+
+            const FString& Output = Recipe.Products[0].ClassPath;
+            const int32 CandidateDistance = BestIngredientDistance + 1;
+            int32* ExistingDistance = Context.InputDistanceByPath.Find(Output);
+            if (!ExistingDistance || CandidateDistance < *ExistingDistance)
+            {
+                Context.InputDistanceByPath.Add(Output, CandidateDistance);
+                Context.InputReachablePaths.Add(Output);
+                Changed = true;
+            }
+        }
+        if (!Changed) break;
+    }
 
 		FSFPPlanNode TargetNode;
 		TargetNode.Id = 0;

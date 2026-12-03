@@ -10,6 +10,9 @@
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 #include "Engine/Engine.h"
+#include "Engine/DataAsset.h"
+#include "Engine/DataTable.h"
+#include "UObject/UObjectIterator.h"
 #include "EngineUtils.h"
 #include "Engine/GameInstance.h"
 #include "FGCategory.h"
@@ -36,6 +39,204 @@
 
 namespace
 {
+
+    // FarmDiag-r1: read-only reflection. No ProcessEvent, actor spawning,
+    // asset loading or changes to availability / factory state.
+    bool IsFarmDiagnosticPath(const FString& Path)
+    {
+        return Path.Contains(TEXT("/FicsitFarming/"))
+            || Path.Contains(TEXT("SeedExtractor"))
+            || Path.Contains(TEXT("/Recipes/Plots/"));
+    }
+
+    struct FFarmDiagnosticReader
+    {
+        TArray<const UObject*> Pending;
+        TSet<const UObject*> Seen;
+        int32 Budget = 48000;
+        bool bTruncated = false;
+
+        void Queue(const UObject* Object)
+        {
+            if (!IsValid(Object) || Seen.Contains(Object)) return;
+            if (Pending.Num() >= 160) { bTruncated = true; return; }
+            Seen.Add(Object); Pending.Add(Object);
+        }
+
+        TSharedPtr<FJsonValue> Value(const FProperty* P, const void* Address, int32 Depth)
+        {
+            if (--Budget < 0 || Depth > 7)
+            { bTruncated = true; return MakeShared<FJsonValueString>(TEXT("[limit]")); }
+            if (const FObjectPropertyBase* Ref = CastField<FObjectPropertyBase>(P))
+            {
+                const UObject* Object = Ref->GetObjectPropertyValue(Address);
+                if (!IsValid(Object)) return MakeShared<FJsonValueNull>();
+                if (Object->IsA<UDataAsset>() || Object->IsA<UDataTable>()) Queue(Object);
+                return MakeShared<FJsonValueString>(Object->GetPathName());
+            }
+            if (const FArrayProperty* Array = CastField<FArrayProperty>(P))
+            {
+                FScriptArrayHelper H(Array, Address); TArray<TSharedPtr<FJsonValue>> Out;
+                if (H.Num() > 64) bTruncated = true;
+                for (int32 I=0; I<FMath::Min(H.Num(),64) && Budget>0; ++I)
+                    Out.Add(Value(Array->Inner,H.GetRawPtr(I),Depth+1));
+                return MakeShared<FJsonValueArray>(Out);
+            }
+            if (const FMapProperty* Map = CastField<FMapProperty>(P))
+            {
+                FScriptMapHelper H(Map,Address); TArray<TSharedPtr<FJsonValue>> Out;
+                for (int32 I=0; I<H.GetMaxIndex() && Out.Num()<64 && Budget>0; ++I)
+                {
+                    if (!H.IsValidIndex(I)) continue;
+                    TSharedPtr<FJsonObject> Pair=MakeShared<FJsonObject>();
+                    Pair->SetField(TEXT("key"),Value(Map->KeyProp,H.GetKeyPtr(I),Depth+1));
+                    Pair->SetField(TEXT("value"),Value(Map->ValueProp,H.GetValuePtr(I),Depth+1));
+                    Out.Add(MakeShared<FJsonValueObject>(Pair));
+                }
+                if (H.Num()>Out.Num()) bTruncated=true;
+                return MakeShared<FJsonValueArray>(Out);
+            }
+            if (const FSetProperty* Set = CastField<FSetProperty>(P))
+            {
+                FScriptSetHelper H(Set,Address); TArray<TSharedPtr<FJsonValue>> Out;
+                for (int32 I=0; I<H.GetMaxIndex() && Out.Num()<64 && Budget>0; ++I)
+                    if (H.IsValidIndex(I)) Out.Add(Value(Set->ElementProp,H.GetElementPtr(I),Depth+1));
+                if (H.Num()>Out.Num()) bTruncated=true;
+                return MakeShared<FJsonValueArray>(Out);
+            }
+            if (const FStructProperty* Struct = CastField<FStructProperty>(P))
+                return MakeShared<FJsonValueObject>(Fields(Struct->Struct,Address,Depth+1,false));
+            if (CastField<FNumericProperty>(P) || CastField<FBoolProperty>(P)
+                || CastField<FEnumProperty>(P) || CastField<FNameProperty>(P)
+                || CastField<FStrProperty>(P) || CastField<FTextProperty>(P)
+                || CastField<FSoftObjectProperty>(P))
+            {
+                FString Text; P->ExportTextItem_Direct(Text,Address,nullptr,nullptr,PPF_None);
+                if (Text.Len()>4096) { Text=Text.Left(4096)+TEXT(" [truncated]"); bTruncated=true; }
+                return MakeShared<FJsonValueString>(Text);
+            }
+            return MakeShared<FJsonValueString>(TEXT("[unsupported type]"));
+        }
+
+        TSharedPtr<FJsonObject> Fields(const UStruct* Type,const void* Data,int32 Depth,bool bFilter)
+        {
+            TSharedPtr<FJsonObject> Out=MakeShared<FJsonObject>(); int32 Count=0;
+            for (TFieldIterator<FProperty> It(Type); It && Budget>0; ++It)
+            {
+                const FProperty* P=*It; const FString Name=P->GetName(); const FString Key=Name.ToLower();
+                // Include every mod-owned field, plus selected inherited factory fields.
+                const bool bModOwned=P->GetOwnerStruct()
+                    && (IsFarmDiagnosticPath(P->GetOwnerStruct()->GetPathName())
+                        || P->GetOwnerStruct()->GetPathName().StartsWith(TEXT("/Script/K"))
+                        || P->GetOwnerStruct()->GetPathName().StartsWith(TEXT("/Script/FicsitFarming"))
+                        || P->GetOwnerStruct()->GetPathName().StartsWith(TEXT("/Script/RefinedRDApi"))
+                        || P->GetOwnerStruct()->GetPathName().StartsWith(TEXT("/Script/SatisfactoryPlus")));
+                if (bFilter && !bModOwned && !(Key.Contains(TEXT("seed")) || Key.Contains(TEXT("crop"))
+                    || Key.Contains(TEXT("soil")) || Key.Contains(TEXT("dirt")) || Key.Contains(TEXT("clay"))
+                    || Key.Contains(TEXT("peat")) || Key.Contains(TEXT("recipe")) || Key.Contains(TEXT("unlock"))
+                    || Key.Contains(TEXT("produc")) || Key.Contains(TEXT("consum")) || Key.Contains(TEXT("chance"))
+                    || Key.Contains(TEXT("probab")) || Key.Contains(TEXT("random")) || Key.Contains(TEXT("power"))
+                    || Key.Contains(TEXT("time")) || Key.Contains(TEXT("duration")) || Key.Contains(TEXT("count"))
+                    || Key.Contains(TEXT("amount")) || Key.Contains(TEXT("grow")) || Key.Contains(TEXT("harvest"))
+                    || Key.Contains(TEXT("potential")) || Key.Contains(TEXT("module")) || Key.Contains(TEXT("data")))) continue;
+                if (++Count>160) { bTruncated=true; break; }
+                TSharedPtr<FJsonObject> Field=MakeShared<FJsonObject>();
+                Field->SetStringField(TEXT("type"),P->GetCPPType());
+                if (P->GetOwnerStruct()) Field->SetStringField(TEXT("owner"),P->GetOwnerStruct()->GetPathName());
+                Field->SetField(TEXT("value"),Value(P,P->ContainerPtrToValuePtr<void>(Data),Depth));
+                Out->SetObjectField(Name,Field);
+            }
+            return Out;
+        }
+
+        TSharedPtr<FJsonObject> Object(const UObject* Obj)
+        {
+            TSharedPtr<FJsonObject> Out=MakeShared<FJsonObject>();
+            Out->SetStringField(TEXT("path"),Obj->GetPathName());
+            Out->SetStringField(TEXT("classPath"),Obj->GetClass()->GetPathName());
+            Out->SetObjectField(TEXT("fields"),Fields(Obj->GetClass(),Obj,0,true));
+            TArray<TSharedPtr<FJsonValue>> Hierarchy;
+            for (const UClass* C=Obj->GetClass(); C; C=C->GetSuperClass())
+                Hierarchy.Add(MakeShared<FJsonValueString>(C->GetPathName()));
+            Out->SetArrayField(TEXT("hierarchy"),Hierarchy);
+            TArray<TSharedPtr<FJsonValue>> Functions;
+            for (TFieldIterator<UFunction> It(Obj->GetClass()); It && Functions.Num()<128; ++It)
+            {
+                const FString Name=It->GetName().ToLower();
+                if (!(Name.Contains(TEXT("recipe")) || Name.Contains(TEXT("seed"))
+                    || Name.Contains(TEXT("crop")) || Name.Contains(TEXT("unlock"))
+                    || Name.Contains(TEXT("input")) || Name.Contains(TEXT("output")) || Name.Contains(TEXT("valid"))
+                    || Name.Contains(TEXT("produc")) || Name.Contains(TEXT("overclock")))) continue;
+                TSharedPtr<FJsonObject> Fn=MakeShared<FJsonObject>();
+                Fn->SetStringField(TEXT("name"),It->GetPathName());
+                TArray<TSharedPtr<FJsonValue>> Parameters;
+                for (TFieldIterator<FProperty> P(*It); P && P->HasAnyPropertyFlags(CPF_Parm); ++P)
+                    Parameters.Add(MakeShared<FJsonValueString>(P->GetCPPType()+TEXT(" ")+P->GetName()));
+                Fn->SetArrayField(TEXT("parameters"),Parameters);
+                Functions.Add(MakeShared<FJsonValueObject>(Fn));
+            }
+            Out->SetArrayField(TEXT("functionSignaturesOnly"),Functions);
+            if (const UDataTable* Table=Cast<UDataTable>(Obj))
+            {
+                TArray<TSharedPtr<FJsonValue>> Rows;
+                if (Table->GetRowStruct()) for (const auto& Row:Table->GetRowMap())
+                {
+                    if (Rows.Num()>=64 || Budget<=0) { bTruncated=true; break; }
+                    TSharedPtr<FJsonObject> Entry=MakeShared<FJsonObject>();
+                    Entry->SetStringField(TEXT("name"),Row.Key.ToString());
+                    Entry->SetObjectField(TEXT("fields"),Fields(Table->GetRowStruct(),Row.Value,0,false));
+                    Rows.Add(MakeShared<FJsonValueObject>(Entry));
+                }
+                Out->SetArrayField(TEXT("tableRows"),Rows);
+            }
+            return Out;
+        }
+    };
+
+    TSharedPtr<FJsonObject> CollectFarmDiagnostics(UWorld* World,const TArray<TSubclassOf<UFGRecipe>>& Recipes)
+    {
+        FFarmDiagnosticReader Reader;
+        for (const TSubclassOf<UFGRecipe>& Recipe:Recipes)
+        {
+            if (!IsValid(Recipe.Get())) continue;
+            const UFGRecipe* CDO=Cast<UFGRecipe>(Recipe->GetDefaultObject());
+            if (!IsValid(CDO)) continue;
+            if (IsFarmDiagnosticPath(Recipe->GetPathName())) Reader.Queue(CDO);
+            for (const auto& Product:CDO->GetProducts())
+            {
+                UClass* Class=Product.ItemClass.Get();
+                if (!IsValid(Class) || !IsFarmDiagnosticPath(Class->GetPathName())) continue;
+                if (Class->IsChildOf(UFGBuildingDescriptor::StaticClass()))
+                {
+                    const TSubclassOf<AFGBuildable> Building=AFGBuildable::GetBuildableClassFromRecipe(Recipe);
+                    if (IsValid(Building.Get())) Reader.Queue(Building->GetDefaultObject());
+                }
+                else Reader.Queue(Class->GetDefaultObject());
+            }
+        }
+        // Live machines first in the result, with a per-class bound; inspect all
+        // already-loaded farm tables afterwards. Never force-load third-party assets.
+        TArray<const UObject*> Defaults=MoveTemp(Reader.Pending); Reader.Pending.Reset(); Reader.Seen.Reset();
+        TMap<UClass*,int32> Samples;
+        for (TActorIterator<AFGBuildable> It(World); It; ++It)
+            if (IsValid(*It) && IsFarmDiagnosticPath(It->GetClass()->GetPathName())
+                && Samples.FindRef(It->GetClass())<3)
+            { ++Samples.FindOrAdd(It->GetClass()); Reader.Queue(*It); }
+        for (const UObject* Default:Defaults) Reader.Queue(Default);
+        TArray<TSharedPtr<FJsonValue>> Objects;
+        for (int32 I=0; I<Reader.Pending.Num() && Reader.Budget>0; ++I)
+            Objects.Add(MakeShared<FJsonValueObject>(Reader.Object(Reader.Pending[I])));
+        for (TObjectIterator<UDataTable> It; It && Reader.Budget>0; ++It)
+            if (IsFarmDiagnosticPath(It->GetPathName()) && !Reader.Seen.Contains(*It) && Objects.Num()<128)
+            { Reader.Seen.Add(*It); Objects.Add(MakeShared<FJsonValueObject>(Reader.Object(*It))); }
+        TSharedPtr<FJsonObject> Out=MakeShared<FJsonObject>();
+        Out->SetStringField(TEXT("build"),TEXT("1.9.1-PEP-UI-R2"));
+        Out->SetBoolField(TEXT("truncated"),Reader.bTruncated || Reader.Budget<=0);
+        Out->SetArrayField(TEXT("objects"),Objects);
+        return Out;
+    }
+
+
 
 	// Read-only diagnostic fields. Never invoke Blueprint functions or traverse SCS templates.
 	TSharedPtr<FJsonObject> IndustrialEvolutionFields(const UObject* Object)
@@ -701,6 +902,7 @@ FSFPExportResult USFPRuntimeExporter::ExportRuntimeData(const UObject* WorldCont
 	Root->SetArrayField(TEXT("items"), ItemValues);
 	Root->SetArrayField(TEXT("machines"), SortedObjectMapValues(MachinesByPath));
 	Root->SetArrayField(TEXT("industrialEvolutionMachines"), IndustrialEvolutionMachines);
+	Root->SetObjectField(TEXT("farmDiagnostics"), CollectFarmDiagnostics(World, Recipes));
 	Root->SetArrayField(TEXT("transport"), SortedObjectMapValues(TransportByPath));
 	Root->SetArrayField(TEXT("warnings"), Warnings);
 
@@ -710,7 +912,7 @@ FSFPExportResult USFPRuntimeExporter::ExportRuntimeData(const UObject* WorldCont
 	FString DiagnosticError;
 	const bool bDiagnosticSuccess = DiagnosticSolver.Initialize(World, DiagnosticError);
 	TSharedRef<FJsonObject> MinerDiagnosticJson = MakeShared<FJsonObject>();
-	MinerDiagnosticJson->SetStringField(TEXT("build"), TEXT("1.5.2-Release"));
+	MinerDiagnosticJson->SetStringField(TEXT("build"), TEXT("1.9.1-PEP-UI-R2"));
 	MinerDiagnosticJson->SetBoolField(TEXT("catalogInitialized"), bDiagnosticSuccess);
 	MinerDiagnosticJson->SetStringField(TEXT("error"), DiagnosticError);
 	TArray<TSharedPtr<FJsonValue>> MinerTrace;
@@ -720,6 +922,28 @@ FSFPExportResult USFPRuntimeExporter::ExportRuntimeData(const UObject* WorldCont
 	}
 	MinerDiagnosticJson->SetArrayField(TEXT("trace"), MinerTrace);
 	Root->SetObjectField(TEXT("minerDiagnostics"), MinerDiagnosticJson);
+    TSharedRef<FJsonObject> PEPDiagnostics = MakeShared<FJsonObject>();
+    int32 PEPRecipes = 0, PEPAvailableRecipes = 0, PEPBiomassRoutes = 0;
+    bool bHarvestAtmosphere = false, bHarvestWater = false;
+    for (const FSFPPlannerRecipe& Route : DiagnosticSolver.GetRuntimeRecipes())
+    {
+        if (Route.ClassPath.StartsWith(TEXT("/PEP_Mod/")))
+        {
+            ++PEPRecipes;
+            if (Route.bAvailable) ++PEPAvailableRecipes;
+            bHarvestAtmosphere |= Route.ClassPath.EndsWith(TEXT("/SKBK_Recipe_HarvestAtmosphere.SKBK_Recipe_HarvestAtmosphere_C"));
+            bHarvestWater |= Route.ClassPath.EndsWith(TEXT("/SKBK_Recipe_HarvestWater.SKBK_Recipe_HarvestWater_C"));
+        }
+        if (Route.bDirectResourceExtraction && Route.SourceMount == TEXT("PEP_Mod")) ++PEPBiomassRoutes;
+    }
+    PEPDiagnostics->SetStringField(TEXT("adapter"), TEXT("1.9.1-PEP-UI-R2"));
+    PEPDiagnostics->SetNumberField(TEXT("productionRecipes"), PEPRecipes);
+    PEPDiagnostics->SetNumberField(TEXT("availableProductionRecipes"), PEPAvailableRecipes);
+    PEPDiagnostics->SetNumberField(TEXT("rawBiomassMinerRoutes"), PEPBiomassRoutes);
+    PEPDiagnostics->SetBoolField(TEXT("harvestAtmosphereRecipe"), bHarvestAtmosphere);
+    PEPDiagnostics->SetBoolField(TEXT("harvestWaterRecipe"), bHarvestWater);
+    Root->SetObjectField(TEXT("pepCompatibility"), PEPDiagnostics);
+
 	TArray<TSharedPtr<FJsonValue>> SourceRoutes;
 	for (const FSFPPlannerRecipe& Route : DiagnosticSolver.GetRuntimeRecipes())
 	{

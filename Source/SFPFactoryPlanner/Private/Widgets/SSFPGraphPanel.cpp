@@ -1,4 +1,13 @@
 #include "Widgets/SSFPGraphPanel.h"
+#include "SFPGraphSpacing.h"
+#include "SFPPlannerStyle.h"
+#include "SFPVariablePower.h"
+#include "Misc/ConfigCacheIni.h"
+#include "Misc/SecureHash.h"
+#include "Dom/JsonObject.h"
+#include "Serialization/JsonReader.h"
+#include "Serialization/JsonSerializer.h"
+#include "SFPBuildChecklist.h"
 
 #include "InputCoreTypes.h"
 #include "Resources/FGItemDescriptor.h"
@@ -6,6 +15,7 @@
 #include "Fonts/FontMeasure.h"
 #include "Rendering/SlateRenderer.h"
 #include "Rendering/DrawElements.h"
+#include "Layout/Clipping.h"
 #include "SFPLocalization.h"
 #include "SFPNumberFormatting.h"
 #include "Styling/CoreStyle.h"
@@ -15,22 +25,8 @@ namespace
 {
 	FString CurrentGraphItemName(const FString& StoredName, const FString& ItemClassPath)
 	{
-		FString DisplayName = StoredName;
-		if (!ItemClassPath.IsEmpty() && !ItemClassPath.StartsWith(TEXT("SFP.")))
-		{
-			UClass* ItemClass = FSoftClassPath(ItemClassPath).ResolveClass();
-			if (IsValid(ItemClass) && ItemClass->IsChildOf(UFGItemDescriptor::StaticClass()))
-			{
-				const FString RuntimeName = UFGItemDescriptor::GetItemName(
-					TSubclassOf<UFGItemDescriptor>(ItemClass)).ToString();
-				if (!RuntimeName.IsEmpty())
-				{
-					DisplayName = RuntimeName;
-				}
-			}
-		}
-		return SFPLocalization::Translate(DisplayName);
-	}
+        return SFPLocalization::GameName(ItemClassPath, StoredName);
+    }
 
 	const FVector2D NodeSize(560.0f, 344.0f);
 	constexpr float HorizontalSpacing = 1580.0f;
@@ -50,7 +46,7 @@ namespace
 	constexpr float StandardPortBottom = 224.0f;
 	constexpr float RoutingPortTop = 170.0f;
 	constexpr float RoutingPortBottom = 232.0f;
-	constexpr float MinimumReadableZoom = 0.46f;
+	constexpr float MinimumReadableZoom = 0.65f;
 	constexpr float MinimumGraphZoom = 0.05f;
 	constexpr float MaximumGraphZoom = 2.0f;
 	constexpr float MouseWheelZoomStep = 0.05f;
@@ -93,26 +89,35 @@ namespace
 
 	FString GraphNodeTitle(const FSFPPlanNode& Node)
 	{
-		FString Title = Node.Title;
+		FString Title = SFPLocalization::GameName(Node.ClassPath, Node.Title);
+        if (Node.Type == ESFPPlanNodeType::Source)
+        {
+            const int32 Marker = Node.Title.Find(TEXT("-Rohstoffknoten"));
+            if (Marker != INDEX_NONE) Title += SFPLocalization::Translate(Node.Title.Mid(Marker));
+        }
+        if (Node.Type == ESFPPlanNodeType::Cycle)
+            Title = SFPLocalization::Select(TEXT("Kreislauf:"), TEXT("Cycle:")) + TEXT(" ") + Title;
 		if (Node.Type == ESFPPlanNodeType::Target && !Node.ClassPath.Equals(TEXT("SFP.PowerGrid")))
 		{
-			Title = FString::Printf(TEXT("Lagercontainer: %s"), *Node.Title);
+			Title = FString::Printf(TEXT("Lagercontainer: %s"), *SFPLocalization::GameName(Node.ClassPath, Node.Title));
 		}
 		else if (Node.Type == ESFPPlanNodeType::Byproduct)
 		{
-			Title = FString::Printf(TEXT("Nebenprodukt-Lager: %s"), *Node.Title);
+			Title = FString::Printf(TEXT("Nebenprodukt-Lager: %s"), *SFPLocalization::GameName(Node.ClassPath, Node.Title));
 		}
+		if (FSFPBuildChecklist::Required(Node) > 0)
+			Title += FString::Printf(TEXT(" [%d/%d]"), FSFPBuildChecklist::Done(Node), FSFPBuildChecklist::Required(Node));
 		return Node.bCompleted ? FString::Printf(TEXT("✓ %s"), *Title) : Title;
 	}
 
 	FString CompactGraphNodeTitle(const FSFPPlanNode& Node)
 	{
-		FString Title = Node.Title;
+		FString Title = SFPLocalization::GameName(Node.ClassPath, Node.Title);
 		if (Node.Type == ESFPPlanNodeType::Target || Node.Type == ESFPPlanNodeType::Byproduct)
 		{
 			// The storage-card prefix is useful at detail zoom but wastes nearly all
 			// of the width in the compact overview.
-			Title = Node.Title;
+			Title = SFPLocalization::GameName(Node.ClassPath, Node.Title);
 		}
 		else if (Node.Type == ESFPPlanNodeType::Source)
 		{
@@ -122,8 +127,28 @@ namespace
 				Title = Title.Left(ResourceMarker);
 			}
 		}
+		if (FSFPBuildChecklist::Required(Node) > 0)
+			Title += FString::Printf(TEXT(" [%d/%d]"), FSFPBuildChecklist::Done(Node), FSFPBuildChecklist::Required(Node));
 		return Node.bCompleted ? FString::Printf(TEXT("✓ %s"), *Title) : Title;
 	}
+
+
+    FText FitGraphLabel(const FText& Text, const FSlateFontInfo& Font, float Width)
+    {
+        const auto Measure = FSlateApplication::Get().GetRenderer()->GetFontMeasureService();
+        TArray<FString> Lines;
+        Text.ToString().ParseIntoArrayLines(Lines, false);
+        const FString Ellipsis = TEXT("…");
+        for (FString& Line : Lines)
+        {
+            if (Measure->Measure(Line, Font).X <= Width) continue;
+            if (Measure->Measure(Ellipsis, Font).X > Width) { Line.Empty(); continue; }
+            while (!Line.IsEmpty() && Measure->Measure(Line + Ellipsis, Font).X > Width)
+                Line.LeftChopInline(1, EAllowShrinking::No);
+            Line += Ellipsis;
+        }
+        return FText::FromString(FString::Join(Lines, TEXT("\n")));
+    }
 
 	FText WrapNodeHeaderText(const FString& InText)
 	{
@@ -383,22 +408,73 @@ namespace
 	}
 }
 
+void SSFPGraphPanel::ToggleSpaciousLayout()
+{
+    bSpaciousLayout = !bSpaciousLayout;
+    ManualNodeOffsets.Reset();
+    RebuildLayout(); FitGraph(); SaveViewport();
+}
+
 void SSFPGraphPanel::Construct(const FArguments& InArgs)
 {
+    ViewUserKey = InArgs._ViewUserKey;
 	NodeCompletionChanged = InArgs._OnNodeCompletionChanged;
+    ByproductActivated = InArgs._OnByproductActivated;
+    RecipeActivated = InArgs._OnRecipeActivated;
+	SetClipping(EWidgetClipping::ClipToBoundsAlways);
 	SetCanTick(false);
 }
 
 void SSFPGraphPanel::SetPlan(TSharedPtr<const FSFPPlanResult> InPlan)
 {
+    SaveViewport();
+    bViewportReady = false;
 	Plan = MoveTemp(InPlan);
+    ViewSection = TEXT("SFPFactoryPlanner.View.") + FMD5::HashAnsiString(*(ViewUserKey + TEXT(":")
+        + (Plan.IsValid() ? Plan->ViewStateId : TEXT("empty"))));
+    FString Layout;
+    if (Plan.IsValid())
+    {
+        for (const auto& N : Plan->Nodes)
+            Layout += FString::Printf(TEXT("%d:%d:%s:%s;"),N.Id,static_cast<int32>(N.Type),*N.ClassPath,*N.RecipeClassPath);
+        for (const auto& E : Plan->Edges)
+            Layout += FString::Printf(TEXT("%d>%d:%s;"),E.SourceNodeId,E.TargetNodeId,*E.ItemClassPath);
+    }
+    LayoutKey = FMD5::HashAnsiString(*Layout);
 	ManualNodeOffsets.Reset();
 	HoveredNodeId = INDEX_NONE;
 	HoveredPortNodeId = INDEX_NONE;
 	HoveredPortItemClassPath.Reset();
+    const bool Restored = RestoreViewport();
 	RebuildLayout();
-	ResetView();
+    if (!Restored) ResetView();
+    if (bPreserveRecipeView)
+    {
+        Zoom = RecipeViewZoom; Pan = RecipeViewPan;
+        if (Plan.IsValid()) for (const auto& N : Plan->Nodes)
+            if (N.Type == ESFPPlanNodeType::Machine && N.ProducedItemClassPath == RecipeViewItem)
+                if (const auto* Position = GraphPositions.Find(N.Id))
+                { Pan = RecipeViewAnchor - *Position * Zoom; break; }
+        bPreserveRecipeView = false;
+    }
+    bViewportReady = true;
+    SaveViewport();
 	Invalidate(EInvalidateWidgetReason::Paint);
+}
+
+void SSFPGraphPanel::PreserveRecipeView(int32 NodeId)
+{
+    bPreserveRecipeView = false;
+    if (!Plan.IsValid()) return;
+    for (const auto& N : Plan->Nodes) if (N.Id == NodeId)
+        if (const auto* Position = GraphPositions.Find(NodeId))
+        {
+            RecipeViewItem = N.ProducedItemClassPath;
+            RecipeViewAnchor = TransformGraphPoint(*Position);
+            RecipeViewPan = Pan; RecipeViewZoom = Zoom;
+            bPreserveRecipeView = true;
+            break;
+        }
 }
 
 void SSFPGraphPanel::RefreshCompletionState()
@@ -408,6 +484,16 @@ void SSFPGraphPanel::RefreshCompletionState()
 		for (const FSFPPlanNode& Node : Plan->Nodes)
 		{
 			NodeTitles.FindOrAdd(Node.Id) = SFPLocalization::Text(CompactGraphNodeTitle(Node));
+            FString RecipeTitle = GraphNodeTitle(Node);
+            if (Node.Type == ESFPPlanNodeType::Machine && !Node.Detail.IsEmpty())
+            {
+                FString FirstLine, Remainder;
+                if (Node.Detail.Split(TEXT("\n"), &FirstLine, &Remainder))
+                    RecipeTitle = FirstLine + FString::Printf(TEXT(" [%d/%d]"), FSFPBuildChecklist::Done(Node), FSFPBuildChecklist::Required(Node));
+            }
+            if (Node.Type == ESFPPlanNodeType::Machine)
+                RecipeTitle += SFPLocalization::Select(TEXT(" • Rezept ändern"), TEXT(" • Change recipe"));
+            NodeRecipeTitles.FindOrAdd(Node.Id) = WrapNodeHeaderText(RecipeTitle);
 		}
 	}
 	Invalidate(EInvalidateWidgetReason::Paint);
@@ -416,6 +502,7 @@ void SSFPGraphPanel::RefreshCompletionState()
 void SSFPGraphPanel::RebuildLayout()
 {
 	GraphPositions.Reset();
+    ProcessingGroups.Reset(); ProcessingBounds.Reset(); ProcessingNames.Reset();
 	NodeColumns.Reset();
 	OutgoingEdgesByNode.Reset();
 	IncomingEdgesByNode.Reset();
@@ -440,6 +527,13 @@ void SSFPGraphPanel::RebuildLayout()
 		return;
 	}
 
+    // Routing infrastructure is regenerated after each merge. Derive its group from
+    // all downstream consumers, so boundary splitters stay with the main plan.
+    for (const auto& N : Plan->Nodes)
+    {
+        ProcessingGroups.Add(N.Id, N.ByproductGroup);
+        if (N.ByproductGroup > 0) ProcessingNames.Add(N.ByproductGroup, N.ByproductSourceName);
+    }
 	GraphPositions.Reserve(Plan->Nodes.Num());
 	NodeColumns.Reserve(Plan->Nodes.Num());
 	NodeTitles.Reserve(Plan->Nodes.Num());
@@ -469,10 +563,12 @@ void SSFPGraphPanel::RebuildLayout()
 			FString Remainder;
 			if (Node.Detail.Split(TEXT("\n"), &FirstLine, &Remainder))
 			{
-				RecipeTitle = FirstLine;
+				RecipeTitle = FirstLine + FString::Printf(TEXT(" [%d/%d]"), FSFPBuildChecklist::Done(Node), FSFPBuildChecklist::Required(Node));
 			}
 		}
-		NodeRecipeTitles.Add(Node.Id, WrapNodeHeaderText(RecipeTitle));
+		if (Node.Type == ESFPPlanNodeType::Machine)
+            RecipeTitle += SFPLocalization::Select(TEXT(" • Rezept ändern"), TEXT(" • Change recipe"));
+        NodeRecipeTitles.Add(Node.Id, WrapNodeHeaderText(RecipeTitle));
 
 		if (Node.Type == ESFPPlanNodeType::Machine && Node.MachineCount > KINDA_SMALL_NUMBER)
 		{
@@ -483,7 +579,7 @@ void SSFPGraphPanel::RebuildLayout()
 				? Node.FullClockMachineCount
 				: FMath::FloorToInt(Node.MachineCount + KINDA_SMALL_NUMBER);
 			const double FullClockPercent = Node.BuiltMachineCount > 0
-				? FMath::Max(0.0, Node.ConfiguredClockPercent)
+				? FMath::Max(0.0, Node.BalancedClockPercent > 0.0 ? Node.BalancedClockPercent : Node.ConfiguredClockPercent)
 				: 100.0;
 			const double PartialPercent = Node.BuiltMachineCount > 0
 				? FMath::Max(0.0, Node.PartialClockPercent)
@@ -493,10 +589,10 @@ void SSFPGraphPanel::RebuildLayout()
 					? FString::Printf(
 						TEXT("%d×%s%% + 1×%s%%"),
 						FullMachines,
-						*FSFPNumberFormatting::Decimal(FullClockPercent, 1),
+						*FSFPNumberFormatting::Decimal(FullClockPercent, Node.BalancedClockPercent > 0.0 ? 3 : 1),
 						*FSFPNumberFormatting::Decimal(PartialPercent, 1))
 					: FString::Printf(TEXT("1×%s%%"), *FSFPNumberFormatting::Decimal(PartialPercent, 1)))
-				: FString::Printf(TEXT("%d×%s%%"), BuiltMachines, *FSFPNumberFormatting::Decimal(FullClockPercent, 1));
+				: FString::Printf(TEXT("%d×%s%%"), BuiltMachines, *FSFPNumberFormatting::Decimal(FullClockPercent, Node.BalancedClockPercent > 0.0 ? 3 : 1));
 			NodeMachineMeta.Add(Node.Id, SFPLocalization::Text(FString::Printf(
 				TEXT("%s  ·  %d Maschinen"), *Node.Title, BuiltMachines)));
 
@@ -511,7 +607,11 @@ void SSFPGraphPanel::RebuildLayout()
 					*FSFPNumberFormatting::Decimal(Node.PowerMW, 2));
 
 			FString FooterSecondary = ClockText;
-			if (Node.SomersloopCount > 0)
+			if (Node.bOverrideProductionBoost)
+			{
+				FooterSecondary += FString::Printf(TEXT("  |  Boost x%s (manual)"), *FSFPNumberFormatting::Decimal(Node.ProductionBoost, 3));
+			}
+			else if (Node.SomersloopCount > 0)
 			{
 				FooterSecondary += FString::Printf(
 					TEXT("  |  Sloop %d  |  Boost x%s"),
@@ -520,8 +620,28 @@ void SSFPGraphPanel::RebuildLayout()
 			}
 			NodeFooter.Add(Node.Id, SFPLocalization::Text(FooterPrimary));
 			NodeFooterSecondary.Add(Node.Id, SFPLocalization::Text(FooterSecondary));
-			NodeFooterTertiary.Add(Node.Id, FText::GetEmpty());
+			FString Alternative;
+			if (Node.AlternativeMaxClockPercent > Node.ConfiguredClockPercent)
+			{
+				const auto Packed = SFPVariablePower::ClockedPowerConfigured(0, Node.MachineCount,
+					Node.AlternativeMaxClockPercent / 100.0, 1, 1, 1);
+				if (Packed.BuiltMachines > 0 && Packed.BuiltMachines < BuiltMachines)
+				{
+					const double EqualClock = FMath::Min(Node.AlternativeMaxClockPercent,
+						Node.MachineCount * 100.0 / Packed.BuiltMachines);
+					Alternative = SFPLocalization::Select(TEXT("Alternativ: "), TEXT("Alternative: "))
+						+ FString::Printf(TEXT("%d × %s%%"), Packed.BuiltMachines, *FSFPNumberFormatting::Decimal(EqualClock, 1));
+				}
+			}
+			NodeFooterTertiary.Add(Node.Id, SFPLocalization::Text(Alternative));
 		}
+        else if (Node.Type == ESFPPlanNodeType::Byproduct)
+        {
+            NodeFooter.Add(Node.Id, SFPLocalization::Text(SFPLocalization::Select(
+                TEXT("Anklicken: Verwertung vorschlagen"), TEXT("Click: suggest processing"))));
+            NodeFooterSecondary.Add(Node.Id, FText::GetEmpty());
+            NodeFooterTertiary.Add(Node.Id, FText::GetEmpty());
+        }
 		else if (Node.Type == ESFPPlanNodeType::Generator
 			&& Node.ProducedItemClassPath == TEXT("SFP.ElectricPower")
 			&& Node.BuiltMachineCount > 0)
@@ -601,6 +721,19 @@ void SSFPGraphPanel::RebuildLayout()
 		}
 	}
 
+    // Resolve routing groups in reverse topological order, once per node.
+    for (int32 I = ReadyNodes.Num()-1; I >= 0; --I)
+    {
+        const int32 Id = ReadyNodes[I];
+        if (!RoutingNodeIds.Contains(Id)) continue;
+        const auto* Consumers = OutgoingNodesByNode.Find(Id);
+        if (!Consumers || Consumers->IsEmpty()) continue;
+        int32 Group = ProcessingGroups.FindRef((*Consumers)[0]);
+        for (int32 Target : *Consumers)
+            if (ProcessingGroups.FindRef(Target) != Group) { Group = 0; break; }
+        ProcessingGroups.Add(Id, Group);
+    }
+
 	// A genuine recipe cycle cannot be topologically ordered. Keep the previous
 	// depth placement only for those explicitly unresolved nodes; their edges use
 	// the separate reverse-route fallback instead of distorting ordinary plans.
@@ -613,6 +746,12 @@ void SSFPGraphPanel::RebuildLayout()
 		MaxLayoutColumn = FMath::Max(MaxLayoutColumn, NodeColumns.FindRef(Node.Id));
 	}
 
+    TMap<int32, int32> GroupLastColumn;
+    for (const auto& N : Plan->Nodes)
+    {
+        int32& Last = GroupLastColumn.FindOrAdd(ProcessingGroups.FindRef(N.Id));
+        Last = FMath::Max(Last, NodeColumns.FindRef(N.Id));
+    }
 	// All requested products and ordinary byproduct leaves share one terminal
 	// column, even when their recipe chains have different lengths. This keeps
 	// the right edge visually final and gives shorter feeder branches room to
@@ -626,7 +765,7 @@ void SSFPGraphPanel::RebuildLayout()
 				|| Node.Type == ESFPPlanNodeType::Byproduct
 				|| bTerminalLeaf))
 		{
-			NodeColumns.FindChecked(Node.Id) = MaxLayoutColumn;
+			NodeColumns.FindChecked(Node.Id) = GroupLastColumn.FindRef(ProcessingGroups.FindRef(Node.Id));
 		}
 	}
 
@@ -646,7 +785,8 @@ void SSFPGraphPanel::RebuildLayout()
 		int32 FirstConsumerColumn = TNumericLimits<int32>::Max();
 		for (const int32 TargetNodeId : *Targets)
 		{
-			if (TopologicallyPlacedNodes.Contains(TargetNodeId))
+			if (TopologicallyPlacedNodes.Contains(TargetNodeId)
+                && ProcessingGroups.FindRef(TargetNodeId) == ProcessingGroups.FindRef(NodeId))
 			{
 				FirstConsumerColumn = FMath::Min(
 					FirstConsumerColumn,
@@ -659,6 +799,22 @@ void SSFPGraphPanel::RebuildLayout()
 			NodeColumn = FMath::Max(NodeColumn, FirstConsumerColumn - 1);
 		}
 	}
+
+    // Keep each explicit processing branch in its own rightward region. Preserve
+    // its topological rank internally; group IDs follow the order of additions.
+    TArray<int32> GroupIds;
+    GroupLastColumn.GetKeys(GroupIds); GroupIds.Sort();
+    int32 NextColumn = 0;
+    for (int32 Group : GroupIds)
+    {
+        int32 First = MAX_int32, Last = 0;
+        for (const auto& N : Plan->Nodes) if (ProcessingGroups.FindRef(N.Id) == Group)
+        { First = FMath::Min(First, NodeColumns.FindRef(N.Id)); Last = FMath::Max(Last, NodeColumns.FindRef(N.Id)); }
+        for (const auto& N : Plan->Nodes) if (ProcessingGroups.FindRef(N.Id) == Group)
+            NodeColumns.FindChecked(N.Id) += NextColumn - First;
+        NextColumn += Last - First + 2;
+    }
+    MaxLayoutColumn = FMath::Max(0, NextColumn - 2);
 
 	// Connections to the same or an earlier production stage are genuine
 	// feedback flows. Route them through stable, dedicated lanes above the
@@ -816,6 +972,10 @@ void SSFPGraphPanel::RebuildLayout()
 	{
 		MaximumRows = FMath::Max(MaximumRows, Pair.Value.Num());
 	}
+    const FVector2D ViewSize = GetCachedGeometry().GetLocalSize();
+    const double Aspect = ViewSize.X > 100 && ViewSize.Y > 100 ? ViewSize.X / ViewSize.Y : 1.8;
+    const float RowSpacing = static_cast<float>(SFPGraphSpacing::RowSpacing(
+        (MaxLayoutColumn + 1) * RouteColumnSpacing, MaximumRows, Aspect, bSpaciousLayout));
 	for (int32 Column = 0; Column <= MaxLayoutColumn; ++Column)
 	{
 		const TArray<int32>* NodeIds = NodesByColumn.Find(Column);
@@ -833,7 +993,7 @@ void SSFPGraphPanel::RebuildLayout()
 					/ static_cast<float>(NodeIds->Num() + 1)) - 1.0f;
 			FVector2D Position(
 				static_cast<float>(Column) * RouteColumnSpacing,
-				GraphContentTop + DistributedRowSlot * VerticalSpacing);
+				GraphContentTop + DistributedRowSlot * RowSpacing);
 			Position += ManualNodeOffsets.FindRef((*NodeIds)[Row]);
 			GraphPositions.Add((*NodeIds)[Row], Position);
 			GraphExtent.X = FMath::Max(GraphExtent.X, Position.X + NodeSize.X);
@@ -841,6 +1001,19 @@ void SSFPGraphPanel::RebuildLayout()
 		}
 	}
 
+    for (const auto& N : Plan->Nodes)
+    {
+        const int32 Group = ProcessingGroups.FindRef(N.Id);
+        if (Group <= 0) continue;
+        const FVector2D P = GraphPositions.FindRef(N.Id);
+        const FSlateRect R(P.X - 32, P.Y - 72, P.X + NodeSize.X + 32, P.Y + NodeSize.Y + 32);
+        if (auto* B = ProcessingBounds.Find(Group))
+        { B->Left = FMath::Min(B->Left,R.Left); B->Top = FMath::Min(B->Top,R.Top);
+          B->Right = FMath::Max(B->Right,R.Right); B->Bottom = FMath::Max(B->Bottom,R.Bottom); }
+        else ProcessingBounds.Add(Group, R);
+        GraphExtent.X = FMath::Max(GraphExtent.X, static_cast<double>(R.Right));
+        GraphExtent.Y = FMath::Max(GraphExtent.Y, static_cast<double>(R.Bottom));
+    }
 	ColumnTitles.SetNum(MaxLayoutColumn + 1);
 	for (int32 Column = 0; Column <= MaxLayoutColumn; ++Column)
 	{
@@ -1080,8 +1253,9 @@ void SSFPGraphPanel::RebuildLayout()
 				|| Form.Equals(TEXT("GAS"), ESearchCase::IgnoreCase);
 			const FString Unit = bFluid ? TEXT(" m³/min") : TEXT("/min");
 			const FString Lines = TotalLines > 1 ? FString::Printf(TEXT(" · %d Linien"), TotalLines) : FString();
-			Port.Label = SFPLocalization::Text(FString::Printf(TEXT("%s  %s%s%s"),
-				*ItemName, *FSFPNumberFormatting::Decimal(TotalRate), *Unit, *Lines));
+			Port.Label = FText::FromString(FString::Printf(TEXT("%s%s · %s%s"),
+                *FSFPNumberFormatting::Decimal(TotalRate), *Unit, *ItemName,
+                *SFPLocalization::Translate(Lines)));
 		}
 	};
 	for (const FSFPPlanNode& Node : Plan->Nodes)
@@ -1267,6 +1441,7 @@ void SSFPGraphPanel::RebuildLayout()
 		Layout.RoutePoints[6].Y = TargetY;
 		Layout.RoutePoints[7].Y = TargetY;
 	}
+	FSFPBuildChecklist::PublishGraphOrder(Plan.Get(), GraphPositions);
 }
 
 void SSFPGraphPanel::FitGraph()
@@ -1347,22 +1522,56 @@ FLinearColor SSFPGraphPanel::GetNodeColor(const ESFPPlanNodeType Type) const
 	switch (Type)
 	{
 	case ESFPPlanNodeType::Generator:
-		return FLinearColor(0.66f, 0.48f, 0.035f, 0.99f);
+		return FLinearColor(0.045f,0.033f,0.080f,1);
 	case ESFPPlanNodeType::Machine:
-		return FLinearColor(0.075f, 0.235f, 0.29f, 0.99f);
+		return SFPPlannerStyle::Panel;
 	case ESFPPlanNodeType::Target:
-		return FLinearColor(0.82f, 0.31f, 0.035f, 0.99f);
+		return FLinearColor(0.018f,0.070f,0.054f,1);
 	case ESFPPlanNodeType::Byproduct:
-		return FLinearColor(0.55f, 0.35f, 0.045f, 0.99f);
+		return FLinearColor(0.070f,0.046f,0.021f,1);
 	case ESFPPlanNodeType::Cycle:
-		return FLinearColor(0.52f, 0.055f, 0.045f, 0.99f);
+		return FLinearColor(0.080f,0.025f,0.032f,1);
 	case ESFPPlanNodeType::Splitter:
-		return FLinearColor(0.68f, 0.245f, 0.035f, 0.99f);
+		return FLinearColor(0.027f,0.054f,0.066f,1);
 	case ESFPPlanNodeType::Merger:
-		return FLinearColor(0.075f, 0.38f, 0.36f, 0.99f);
+		return FLinearColor(0.027f,0.054f,0.066f,1);
 	default:
-		return FLinearColor(0.20f, 0.22f, 0.225f, 0.99f);
+		return SFPPlannerStyle::Panel;
 	}
+}
+
+FLinearColor SSFPGraphPanel::GetNodeMaterialColor(const FSFPPlanNode& Node) const
+{
+	if (Node.Type == ESFPPlanNodeType::Generator)
+	{
+		FSFPPlanEdge PowerEdge;
+		PowerEdge.Form = TEXT("power");
+		return GetEdgeColor(PowerEdge);
+	}
+	// Machine colours follow the planned primary product, not the first
+	// incidental by-product. Adjacency maps avoid scanning the whole graph.
+	if (!Node.ProducedItemClassPath.IsEmpty())
+	{
+		FSFPPlanEdge ProductEdge;
+		ProductEdge.ItemClassPath = Node.ProducedItemClassPath;
+		return GetEdgeColor(ProductEdge);
+	}
+	for (const TMap<int32, TArray<int32>>* Adjacency : { &OutgoingEdgesByNode, &IncomingEdgesByNode })
+	{
+		if (const TArray<int32>* Indices = Adjacency->Find(Node.Id))
+		{
+			for (const int32 Index : *Indices)
+			{
+				if (Plan->Edges.IsValidIndex(Index))
+				{
+					const FSFPPlanEdge& Edge = Plan->Edges[Index];
+					if (Edge.Form != TEXT("power") && (!Edge.ItemClassPath.IsEmpty() || !Edge.ItemName.IsEmpty()))
+						return GetEdgeColor(Edge);
+				}
+			}
+		}
+	}
+	return SFPPlannerStyle::Outline;
 }
 
 FLinearColor SSFPGraphPanel::GetEdgeColor(const FSFPPlanEdge& Edge) const
@@ -1372,6 +1581,88 @@ FLinearColor SSFPGraphPanel::GetEdgeColor(const FSFPPlanEdge& Edge) const
 	if (Edge.Form == TEXT("power"))
 	{
 		return FLinearColor(1.0f, 0.82f, 0.16f, 1.0f);
+	}
+
+	// Match material identities, never substrings of full package paths (e.g.
+	// sulfuric acid must not accidentally match sulfur). Unknown items retain
+	// the deterministic palette below.
+	auto MaterialToken = [](FString Value)
+	{
+		int32 Dot = INDEX_NONE;
+		if (Value.FindLastChar(TEXT('.'), Dot)) Value = Value.Mid(Dot + 1);
+		Value = Value.ToLower();
+		Value.RemoveFromStart(TEXT("desc_"));
+		Value.RemoveFromStart(TEXT("item_"));
+		Value.RemoveFromEnd(TEXT("_c"));
+		Value.ReplaceInline(TEXT("_"), TEXT(""));
+		Value.ReplaceInline(TEXT(" "), TEXT(""));
+		return Value;
+	};
+	const FString Token = MaterialToken(Edge.ItemClassPath.IsEmpty() ? Edge.ItemName : Edge.ItemClassPath);
+	struct FMaterialTint { const TCHAR* Token; FLinearColor Color; };
+	static const FMaterialTint MaterialTints[] = {
+		{ TEXT("sulfur"), FLinearColor(1.00f, 0.82f, 0.06f, 1.0f) },
+		{ TEXT("sulphur"), FLinearColor(1.00f, 0.82f, 0.06f, 1.0f) },
+		{ TEXT("schwefel"), FLinearColor(1.00f, 0.82f, 0.06f, 1.0f) },
+		{ TEXT("water"), FLinearColor(0.08f, 0.48f, 1.00f, 1.0f) },
+		{ TEXT("wasser"), FLinearColor(0.08f, 0.48f, 1.00f, 1.0f) },
+		{ TEXT("coal"), FLinearColor(0.24f, 0.27f, 0.31f, 1.0f) },
+		{ TEXT("kohle"), FLinearColor(0.24f, 0.27f, 0.31f, 1.0f) },
+		{ TEXT("orecopper"), FLinearColor(0.90f, 0.38f, 0.13f, 1.0f) },
+		{ TEXT("copperore"), FLinearColor(0.90f, 0.38f, 0.13f, 1.0f) },
+		{ TEXT("copperingot"), FLinearColor(0.90f, 0.38f, 0.13f, 1.0f) },
+		{ TEXT("ingotcopper"), FLinearColor(0.90f, 0.38f, 0.13f, 1.0f) },
+		{ TEXT("kupfererz"), FLinearColor(0.90f, 0.38f, 0.13f, 1.0f) },
+		{ TEXT("kupferbarren"), FLinearColor(0.90f, 0.38f, 0.13f, 1.0f) },
+		{ TEXT("coppersheet"), FLinearColor(0.90f, 0.38f, 0.13f, 1.0f) },
+		{ TEXT("oreiron"), FLinearColor(0.48f, 0.59f, 0.70f, 1.0f) },
+		{ TEXT("ironore"), FLinearColor(0.48f, 0.59f, 0.70f, 1.0f) },
+		{ TEXT("ironingot"), FLinearColor(0.48f, 0.59f, 0.70f, 1.0f) },
+		{ TEXT("ingotiron"), FLinearColor(0.48f, 0.59f, 0.70f, 1.0f) },
+		{ TEXT("eisenerz"), FLinearColor(0.48f, 0.59f, 0.70f, 1.0f) },
+		{ TEXT("eisenbarren"), FLinearColor(0.48f, 0.59f, 0.70f, 1.0f) },
+		{ TEXT("ironplate"), FLinearColor(0.48f, 0.59f, 0.70f, 1.0f) },
+		{ TEXT("ironrod"), FLinearColor(0.48f, 0.59f, 0.70f, 1.0f) },
+		{ TEXT("stone"), FLinearColor(0.78f, 0.72f, 0.52f, 1.0f) },
+		{ TEXT("limestone"), FLinearColor(0.78f, 0.72f, 0.52f, 1.0f) },
+		{ TEXT("kalkstein"), FLinearColor(0.78f, 0.72f, 0.52f, 1.0f) },
+		{ TEXT("concrete"), FLinearColor(0.78f, 0.72f, 0.52f, 1.0f) },
+		{ TEXT("beton"), FLinearColor(0.78f, 0.72f, 0.52f, 1.0f) },
+		{ TEXT("rawquartz"), FLinearColor(0.84f, 0.48f, 0.76f, 1.0f) },
+		{ TEXT("quartz"), FLinearColor(0.84f, 0.48f, 0.76f, 1.0f) },
+		{ TEXT("quartzcrystal"), FLinearColor(0.84f, 0.48f, 0.76f, 1.0f) },
+		{ TEXT("quarzkristall"), FLinearColor(0.84f, 0.48f, 0.76f, 1.0f) },
+		{ TEXT("orebauxite"), FLinearColor(0.72f, 0.24f, 0.12f, 1.0f) },
+		{ TEXT("bauxite"), FLinearColor(0.72f, 0.24f, 0.12f, 1.0f) },
+		{ TEXT("bauxit"), FLinearColor(0.72f, 0.24f, 0.12f, 1.0f) },
+		{ TEXT("oreuranium"), FLinearColor(0.36f, 0.94f, 0.13f, 1.0f) },
+		{ TEXT("uranium"), FLinearColor(0.36f, 0.94f, 0.13f, 1.0f) },
+		{ TEXT("uran"), FLinearColor(0.36f, 0.94f, 0.13f, 1.0f) },
+		{ TEXT("liquidoil"), FLinearColor(0.34f, 0.22f, 0.43f, 1.0f) },
+		{ TEXT("crudeoil"), FLinearColor(0.34f, 0.22f, 0.43f, 1.0f) },
+		{ TEXT("rohoel"), FLinearColor(0.34f, 0.22f, 0.43f, 1.0f) },
+		{ TEXT("rohöl"), FLinearColor(0.34f, 0.22f, 0.43f, 1.0f) },
+		{ TEXT("heavyoilresidue"), FLinearColor(0.53f, 0.23f, 0.62f, 1.0f) },
+		{ TEXT("schwerölrückstand"), FLinearColor(0.53f, 0.23f, 0.62f, 1.0f) },
+		{ TEXT("liquidfuel"), FLinearColor(1.00f, 0.53f, 0.12f, 1.0f) },
+		{ TEXT("fuel"), FLinearColor(1.00f, 0.53f, 0.12f, 1.0f) },
+		{ TEXT("treibstoff"), FLinearColor(1.00f, 0.53f, 0.12f, 1.0f) },
+		{ TEXT("liquidturbofuel"), FLinearColor(0.97f, 0.19f, 0.12f, 1.0f) },
+		{ TEXT("turbofuel"), FLinearColor(0.97f, 0.19f, 0.12f, 1.0f) },
+		{ TEXT("nitrogengas"), FLinearColor(0.43f, 0.69f, 0.92f, 1.0f) },
+		{ TEXT("stickstoff"), FLinearColor(0.43f, 0.69f, 0.92f, 1.0f) },
+		{ TEXT("sulfuricacid"), FLinearColor(0.75f, 0.94f, 0.17f, 1.0f) },
+		{ TEXT("schwefelsäure"), FLinearColor(0.75f, 0.94f, 0.17f, 1.0f) },
+		{ TEXT("steelingot"), FLinearColor(0.37f, 0.46f, 0.54f, 1.0f) },
+		{ TEXT("ingotsteel"), FLinearColor(0.37f, 0.46f, 0.54f, 1.0f) },
+		{ TEXT("stahlbarren"), FLinearColor(0.37f, 0.46f, 0.54f, 1.0f) },
+		{ TEXT("aluminumingot"), FLinearColor(0.69f, 0.78f, 0.87f, 1.0f) },
+		{ TEXT("ingotaluminum"), FLinearColor(0.69f, 0.78f, 0.87f, 1.0f) },
+		{ TEXT("aluminiumbarren"), FLinearColor(0.69f, 0.78f, 0.87f, 1.0f) },
+	};
+	for (const FMaterialTint& Tint : MaterialTints)
+	{
+		if (Token == Tint.Token) return Tint.Color;
 	}
 
 	// r56: colour material flow by the actual product, not by its physical form.
@@ -1481,7 +1772,7 @@ int32 SSFPGraphPanel::OnPaint(
 	}
 	const FVector2D ViewSize = AllottedGeometry.GetLocalSize();
 	const bool bShowEdgeLabels = Zoom >= 0.30f;
-	const bool bShowNodeDetails = Zoom >= 0.30f;
+	const bool bShowNodeDetails = Zoom >= 0.60f;
 	const bool bShowCompactNodeTitles = Zoom >= 0.15f;
 	const bool bShowColumnHeaders = Zoom >= 0.20f;
 	const bool bShowRoutingSymbols = Zoom >= 0.18f;
@@ -1597,6 +1888,31 @@ int32 SSFPGraphPanel::OnPaint(
 		}
 	}
 
+    for (const auto& Group : ProcessingBounds)
+    {
+        const auto& R = Group.Value;
+        const FVector2D A = TransformGraphPoint(FVector2D(R.Left, R.Top));
+        const FVector2D B = TransformGraphPoint(FVector2D(R.Right, R.Bottom));
+        FSlateDrawElement::MakeBox(OutDrawElements, ColumnLayer + 1,
+            AllottedGeometry.ToPaintGeometry(B-A, FSlateLayoutTransform(A)), WhiteBrush,
+            ESlateDrawEffect::None, FLinearColor(0.02f,0.25f,0.24f,0.18f));
+        TArray<FVector2D> Outline{A, FVector2D(B.X,A.Y), B, FVector2D(A.X,B.Y), A};
+        FSlateDrawElement::MakeLines(OutDrawElements, ColumnLayer + 2, AllottedGeometry.ToPaintGeometry(),
+            Outline, ESlateDrawEffect::None, FLinearColor(0.15f,0.85f,0.75f,1), true, 2.0f);
+        if (bShowCompactNodeTitles)
+        {
+            TArray<FString> Names;
+            ProcessingNames.FindRef(Group.Key).ParseIntoArray(Names, TEXT(" + "), true);
+            FString SourceLabel;
+            for (const auto& Name : Names)
+            { if (!SourceLabel.IsEmpty()) SourceLabel += TEXT(" + "); SourceLabel += SFPLocalization::Translate(Name); }
+            const FString Label = SFPLocalization::Select(TEXT("Nebenprodukt-Verarbeitung: "), TEXT("By-product processing: ")) + SourceLabel;
+            FSlateDrawElement::MakeText(OutDrawElements, ColumnLayer + 3,
+                AllottedGeometry.ToPaintGeometry(FVector2D(B.X-A.X,28), FSlateLayoutTransform(A+FVector2D(12,8))),
+                SFPLocalization::Text(Label), FCoreStyle::GetDefaultFontStyle(TEXT("Bold"), FMath::Max(9, FMath::RoundToInt(16*Zoom))),
+                ESlateDrawEffect::None, FLinearColor(0.3f,1,0.85f,1));
+        }
+    }
 	const int32 EdgeLayer = ColumnLayer + 4;
 	// Compact route captions remain readable independently of the large
 	// transport cards. Reserve visible geometry to avoid hiding other wires.
@@ -1608,9 +1924,25 @@ int32 SSFPGraphPanel::OnPaint(
 	};
 	for (const auto& Position : GraphPositions)
 		ReserveCaptionRect(TransformGraphPoint(Position.Value), NodeSize * Zoom, 6.0f);
-	for (const FEdgeLayout& Route : EdgeLayouts)
-	{
-		if (bShowEdgeLabels) ReserveCaptionRect(TransformGraphPoint(Route.LabelPosition), Route.LabelSize * Zoom, 6.0f);
+    const FSlateFontInfo EdgeLabelFont = FCoreStyle::GetDefaultFontStyle(TEXT("Regular"), FMath::Max(8, FMath::RoundToInt(10.0f * Zoom)));
+    const auto EdgeMeasure = FSlateApplication::Get().GetRenderer()->GetFontMeasureService();
+    TArray<FVector2D> PaintedLabelSizes;
+    PaintedLabelSizes.Reserve(EdgeLayouts.Num());
+    for (int32 Index = 0; Index < EdgeLayouts.Num(); ++Index)
+    {
+        FVector2D Size = EdgeLayouts[Index].LabelSize * Zoom;
+        if (EdgeLabels.IsValidIndex(Index))
+        {
+            const FVector2D Measured(EdgeMeasure->Measure(EdgeLabels[Index], EdgeLabelFont));
+            Size.X = FMath::Max(Size.X, Measured.X + 22.0 * Zoom);
+            Size.Y = FMath::Max(Size.Y, Measured.Y + 8.0 * Zoom);
+        }
+        PaintedLabelSizes.Add(Size);
+    }
+    for (int32 RouteIndex = 0; RouteIndex < EdgeLayouts.Num(); ++RouteIndex)
+    {
+        const FEdgeLayout& Route = EdgeLayouts[RouteIndex];
+        if (bShowEdgeLabels) ReserveCaptionRect(TransformGraphPoint(Route.LabelPosition), PaintedLabelSizes[RouteIndex], 6.0f);
 		for (int32 I = 1; I < Route.RoutePoints.Num(); ++I)
 		{
 			const FVector2D A = TransformGraphPoint(Route.RoutePoints[I - 1]);
@@ -1827,7 +2159,7 @@ int32 SSFPGraphPanel::OnPaint(
 		if (bShowEdgeLabels)
 		{
 			const FVector2D LabelPosition = TransformGraphPoint(Layout.LabelPosition);
-			const FVector2D LabelSize = Layout.LabelSize * Zoom;
+			const FVector2D LabelSize = PaintedLabelSizes[EdgeIndex];
 
 			FSlateDrawElement::MakeBox(
 				OutDrawElements,
@@ -1860,7 +2192,7 @@ int32 SSFPGraphPanel::OnPaint(
 					LabelSize - FVector2D(22.0f, 6.0f) * Zoom,
 					FSlateLayoutTransform(LabelPosition + FVector2D(13.0f, 3.0f) * Zoom)),
 				EdgeLabels.IsValidIndex(EdgeIndex) ? EdgeLabels[EdgeIndex] : FText::GetEmpty(),
-				FCoreStyle::GetDefaultFontStyle(TEXT("Regular"), FMath::Max(8, FMath::RoundToInt(10.0f * Zoom))),
+				EdgeLabelFont,
 				ESlateDrawEffect::None,
 				FLinearColor::White);
 		}
@@ -1888,17 +2220,20 @@ int32 SSFPGraphPanel::OnPaint(
 		{
 			continue;
 		}
+		OutDrawElements.PushClip(FSlateClippingZone(
+			AllottedGeometry.ToPaintGeometry(PaintedSize, FSlateLayoutTransform(Position))));
+		const FLinearColor MaterialColor = GetNodeMaterialColor(Node);
 		const bool bNodeHighlighted = Node.Id == HoveredNodeId || Node.Id == HoveredPortNodeId;
 		const FLinearColor OutlineColor = bNodeHighlighted
 			? FLinearColor(0.20f, 0.82f, 1.0f, 1.0f)
 			: (Node.bCompleted
 				? FLinearColor(0.18f, 0.88f, 0.48f, 1.0f)
-				: FLinearColor(0.96f, 0.43f, 0.055f, 1.0f));
+				: MaterialColor);
 		FSlateDrawElement::MakeBox(
 			OutDrawElements,
 			NodeLayer,
 			AllottedGeometry.ToPaintGeometry(PaintedSize, FSlateLayoutTransform(Position)),
-			WhiteBrush,
+			SFPPlannerStyle::Card(),
 			ESlateDrawEffect::None,
 			OutlineColor);
 
@@ -1909,11 +2244,9 @@ int32 SSFPGraphPanel::OnPaint(
 			AllottedGeometry.ToPaintGeometry(
 				PaintedSize - NodeInset * 2.0f,
 				FSlateLayoutTransform(Position + NodeInset)),
-			WhiteBrush,
+			SFPPlannerStyle::Card(),
 			ESlateDrawEffect::None,
-			Node.bCompleted
-				? FLinearColor(0.045f, 0.245f, 0.145f, 0.99f)
-				: GetNodeColor(Node.Type));
+			(GetNodeColor(Node.Type) * 0.82f + MaterialColor * 0.18f));
 
 		const FSlateRect CompletionRect = CompletionBoxForNode(Position, PaintedSize, Zoom);
 		const FVector2D CompletionPosition(CompletionRect.Left, CompletionRect.Top);
@@ -1957,8 +2290,8 @@ int32 SSFPGraphPanel::OnPaint(
 				FMath::Max(1.5f, 2.3f * Zoom));
 		}
 
-		// Zoom LOD: full recipe title above 30 %, compact machine/node title from
-		// 15-30 %, and no persistent title below 15 %. A hovered node keeps a
+		// Zoom LOD: full recipe title from 60 %, compact machine/node title from
+		// 15-60 %, and no persistent title below 15 %. A hovered node keeps a
 		// compact title so the overview remains navigable even at 5 % zoom.
 		const bool bShowNodeTitle = bShowCompactNodeTitles || bNodeHighlighted;
 		if (bShowNodeTitle)
@@ -1968,16 +2301,18 @@ int32 SSFPGraphPanel::OnPaint(
 				: (Title != nullptr ? *Title : (RecipeTitle != nullptr ? *RecipeTitle : FText::GetEmpty()));
 			const float TitleFontSize = bShowNodeDetails ? 13.0f : 10.0f;
 			const float TitleHeight = bShowNodeDetails ? HeaderHeight : 24.0f;
+            const FSlateFontInfo TitleFont = FCoreStyle::GetDefaultFontStyle(TEXT("Bold"),
+                bShowNodeDetails ? FMath::Max(9, FMath::RoundToInt(TitleFontSize * Zoom))
+                    : (bShowCompactNodeTitles ? FMath::Max(7, FMath::RoundToInt(TitleFontSize * Zoom)) : 9));
+            const float TitleWidth = FMath::Max(0.0, PaintedSize.X - CompletionSize.X - 30.0 * static_cast<double>(Zoom));
 			FSlateDrawElement::MakeText(
 				OutDrawElements,
 				NodeLayer + 4,
 				AllottedGeometry.ToPaintGeometry(
 					FVector2D(FMath::Max(36.0, PaintedSize.X - CompletionSize.X - 30.0 * static_cast<double>(Zoom)), TitleHeight * Zoom),
 					FSlateLayoutTransform(Position + FVector2D(12.0f, 8.0f) * Zoom)),
-				HeaderText,
-				FCoreStyle::GetDefaultFontStyle(TEXT("Bold"), bShowNodeDetails
-					? FMath::Max(9, FMath::RoundToInt(TitleFontSize * Zoom))
-					: (bShowCompactNodeTitles ? FMath::Max(6, FMath::RoundToInt(TitleFontSize * Zoom)) : 9)),
+				FitGraphLabel(HeaderText, TitleFont, TitleWidth),
+				TitleFont,
 				ESlateDrawEffect::None,
 				FLinearColor::White);
 		}
@@ -2028,10 +2363,14 @@ int32 SSFPGraphPanel::OnPaint(
 					const FVector2D TextPos = bOutgoing
 						? FVector2D(Position.X + PaintedSize.X - TextWidth - 14.0f * Zoom, Anchor.Y - 10.0f * Zoom)
 						: FVector2D(Position.X + 14.0f * Zoom, Anchor.Y - 10.0f * Zoom);
-					FSlateDrawElement::MakeText(OutDrawElements, NodeLayer + 5,
-						AllottedGeometry.ToPaintGeometry(FVector2D(TextWidth, 22.0f * Zoom), FSlateLayoutTransform(TextPos)),
-						Port.Label, FCoreStyle::GetDefaultFontStyle(TEXT("Regular"), FMath::Max(7, FMath::RoundToInt(8.5f * Zoom))),
-						ESlateDrawEffect::None, FLinearColor(0.93f, 0.95f, 0.98f, 1.0f));
+                    const FSlateFontInfo PortFont = FCoreStyle::GetDefaultFontStyle(TEXT("Regular"), FMath::Max(8, FMath::RoundToInt(8.5f * Zoom)));
+                    const FPaintGeometry LabelGeometry = AllottedGeometry.ToPaintGeometry(
+                        FVector2D(TextWidth, FMath::Max(16.0f, 22.0f * Zoom)), FSlateLayoutTransform(TextPos));
+                    OutDrawElements.PushClip(FSlateClippingZone(LabelGeometry));
+                    FSlateDrawElement::MakeText(OutDrawElements, NodeLayer + 5, LabelGeometry,
+                        FitGraphLabel(Port.Label, PortFont, TextWidth), PortFont,
+                        ESlateDrawEffect::None, FLinearColor(0.93f, 0.95f, 0.98f, 1.0f));
+                    OutDrawElements.PopClip();
 				}
 			};
 			DrawPortLabels(InputPortsByNode.Find(Node.Id), false);
@@ -2114,6 +2453,7 @@ int32 SSFPGraphPanel::OnPaint(
 				Zoom,
 				Node.Type == ESFPPlanNodeType::Byproduct);
 		}
+		OutDrawElements.PopClip();
 	}
 
 	// Every edge endpoint receives a visible coloured port: sources and machines
@@ -2215,7 +2555,8 @@ FReply SSFPGraphPanel::OnMouseButtonDown(const FGeometry& MyGeometry, const FPoi
 			const FSlateRect NodeRect(Position.X, Position.Y, Position.X + PaintedSize.X, Position.Y + PaintedSize.Y);
 			if (ContainsPoint(NodeRect, LocalPosition))
 			{
-				DraggedNodeId = Node.Id;
+				NodePressPosition = MouseEvent.GetScreenSpacePosition(); bNodeMoved = false;
+                DraggedNodeId = Node.Id;
 				bDraggingNode = true;
 				HoveredNodeId = Node.Id;
 				return FReply::Handled().CaptureMouse(SharedThis(this));
@@ -2235,8 +2576,27 @@ FReply SSFPGraphPanel::OnMouseButtonUp(const FGeometry& MyGeometry, const FPoint
 {
 	if (bDraggingNode)
 	{
+        const int32 ClickedId = DraggedNodeId;
+        const bool bActivate = MouseEvent.GetEffectingButton() == EKeys::LeftMouseButton && !bNodeMoved && Plan.IsValid() && Plan->Nodes.ContainsByPredicate(
+            [ClickedId](const FSFPPlanNode& N) { return N.Id == ClickedId && N.Type == ESFPPlanNodeType::Byproduct; });
 		bDraggingNode = false;
 		DraggedNodeId = INDEX_NONE;
+        const bool bRecipe = MouseEvent.GetEffectingButton() == EKeys::LeftMouseButton && !bNodeMoved
+            && Plan.IsValid() && Plan->Nodes.ContainsByPredicate([ClickedId](const FSFPPlanNode& N)
+                { return N.Id == ClickedId && N.Type == ESFPPlanNodeType::Machine && !N.RecipeClassPath.IsEmpty(); });
+        if (bRecipe && RecipeActivated.IsBound())
+        {
+            FSlateApplication::Get().ReleaseAllPointerCapture();
+            RecipeActivated.Execute(ClickedId, MouseEvent.GetScreenSpacePosition());
+            return FReply::Handled();
+        }
+        if (bActivate && ByproductActivated.IsBound())
+        {
+            // Release before opening the menu, otherwise Slate captures back to the graph.
+            FSlateApplication::Get().ReleaseAllPointerCapture();
+            ByproductActivated.Execute(ClickedId, MouseEvent.GetScreenSpacePosition());
+            return FReply::Handled();
+        }
 		// Re-route once after the drag. Solver/plan data is untouched.
 		RebuildLayout();
 		Invalidate(EInvalidateWidgetReason::Paint);
@@ -2260,6 +2620,9 @@ FReply SSFPGraphPanel::OnMouseMove(const FGeometry& MyGeometry, const FPointerEv
 	}
 	if (bDraggingNode && HasMouseCapture() && DraggedNodeId != INDEX_NONE)
 	{
+        if (!bNodeMoved && (MouseEvent.GetScreenSpacePosition()-NodePressPosition).SizeSquared() < 25.0)
+            return FReply::Handled();
+        bNodeMoved = true;
 		const FVector2D GraphDelta = MouseEvent.GetCursorDelta() / FMath::Max(Zoom, 0.01f);
 		ManualNodeOffsets.FindOrAdd(DraggedNodeId) += GraphDelta;
 		if (FVector2D* Position = GraphPositions.Find(DraggedNodeId))
@@ -2345,6 +2708,18 @@ FReply SSFPGraphPanel::OnMouseMove(const FGeometry& MyGeometry, const FPointerEv
 		HoveredNodeId = NewHoveredNode;
 		HoveredPortNodeId = NewHoveredPortNode;
 		HoveredPortItemClassPath = MoveTemp(NewHoveredPortItem);
+        FString HoverText;
+        if (const FSFPPlanNode* Hovered = Plan->Nodes.FindByPredicate([this](const FSFPPlanNode& Node) { return Node.Id == HoveredNodeId; }))
+            HoverText = SFPLocalization::Translate(GraphNodeTitle(*Hovered));
+        if (const FText* Detail = NodeDetails.Find(HoveredNodeId)) HoverText += TEXT("\n") + Detail->ToString();
+        auto AppendPorts = [&](const TArray<FPortDisplay>* Ports, const TCHAR* Heading) {
+            if (Ports == nullptr || Ports->IsEmpty()) return;
+            HoverText += TEXT("\n") + SFPLocalization::Translate(Heading);
+            for (const FPortDisplay& Port : *Ports) HoverText += TEXT("\n") + Port.Label.ToString();
+        };
+        AppendPorts(InputPortsByNode.Find(HoveredNodeId), TEXT("EINGÄNGE"));
+        AppendPorts(OutputPortsByNode.Find(HoveredNodeId), TEXT("AUSGÄNGE"));
+        SetToolTipText(FText::FromString(HoverText));
 		Invalidate(EInvalidateWidgetReason::Paint);
 	}
 	return FReply::Handled();
@@ -2382,4 +2757,102 @@ FReply SSFPGraphPanel::OnMouseButtonDoubleClick(const FGeometry& InMyGeometry, c
 	}
 	FitGraph();
 	return FReply::Handled();
+}
+
+void SSFPGraphPanel::FocusLatestProcessingGroup()
+{
+    int32 Latest = 0;
+    for (const auto& Pair : ProcessingBounds) Latest = FMath::Max(Latest, Pair.Key);
+    const FSlateRect* R = ProcessingBounds.Find(Latest);
+    if (!R) return;
+    const FVector2D View = GetCachedGeometry().GetLocalSize();
+    if (View.X < 100 || View.Y < 100) return;
+    Zoom = FMath::Clamp(static_cast<float>(FMath::Min((View.X-64)/(R->Right-R->Left),
+        (View.Y-64)/(R->Bottom-R->Top))), MinimumGraphZoom, 0.8f);
+    Pan = View*0.5 - FVector2D((R->Left+R->Right)*0.5, (R->Top+R->Bottom)*0.5)*Zoom;
+    Invalidate(EInvalidateWidgetReason::Paint);
+}
+
+void SSFPGraphPanel::SaveViewport()
+{
+    if (!bViewportReady || !GConfig || ViewSection.IsEmpty()) return;
+    TSharedPtr<FJsonObject> Root = MakeShared<FJsonObject>();
+    Root->SetNumberField(TEXT("panX"),Pan.X); Root->SetNumberField(TEXT("panY"),Pan.Y);
+    Root->SetBoolField(TEXT("spacious"),bSpaciousLayout);
+    Root->SetNumberField(TEXT("layoutVersion"),2);
+    Root->SetNumberField(TEXT("zoom"),Zoom); Root->SetStringField(TEXT("layout"),LayoutKey);
+    TArray<TSharedPtr<FJsonValue>> Offsets;
+    for (const auto& Pair : ManualNodeOffsets)
+    {
+        auto Node = MakeShared<FJsonObject>();
+        Node->SetNumberField(TEXT("id"),Pair.Key);
+        Node->SetNumberField(TEXT("x"),Pair.Value.X); Node->SetNumberField(TEXT("y"),Pair.Value.Y);
+        Offsets.Add(MakeShared<FJsonValueObject>(Node));
+    }
+    Root->SetArrayField(TEXT("offsets"),Offsets);
+    FString Json;
+    FJsonSerializer::Serialize(Root.ToSharedRef(),TJsonWriterFactory<>::Create(&Json));
+    GConfig->SetString(*ViewSection,TEXT("Viewport"),*Json,GGameUserSettingsIni);
+}
+
+void SSFPGraphPanel::SaveLocalView(int32 TabIndex)
+{
+    SaveViewport();
+    if (GConfig && !ViewSection.IsEmpty())
+    {
+        GConfig->SetInt(*ViewSection,TEXT("Tab"),FMath::Clamp(TabIndex,0,6),GGameUserSettingsIni);
+        GConfig->Flush(false,GGameUserSettingsIni);
+    }
+}
+
+int32 SSFPGraphPanel::SavedTabIndex(int32 Fallback) const
+{
+    int32 Tab = Fallback;
+    if (GConfig && !ViewSection.IsEmpty()) GConfig->GetInt(*ViewSection,TEXT("Tab"),Tab,GGameUserSettingsIni);
+    return FMath::Clamp(Tab,0,6);
+}
+
+bool SSFPGraphPanel::RestoreViewport()
+{
+    FString Json;
+    if (!GConfig || !GConfig->GetString(*ViewSection,TEXT("Viewport"),Json,GGameUserSettingsIni)
+        || Json.Len() > 4*1024*1024) return false;
+    TSharedPtr<FJsonObject> Root;
+    if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json),Root) || !Root.IsValid()) return false;
+    double X=0,Y=0,Z=1;
+    if (!Root->TryGetNumberField(TEXT("panX"),X) || !Root->TryGetNumberField(TEXT("panY"),Y)
+        || !Root->TryGetNumberField(TEXT("zoom"),Z) || !FMath::IsFinite(X) || !FMath::IsFinite(Y)
+        || !FMath::IsFinite(Z) || FMath::Abs(X)>1e8 || FMath::Abs(Y)>1e8 || Z<MinimumGraphZoom || Z>MaximumGraphZoom) return false;
+    FString SavedLayout; Root->TryGetStringField(TEXT("layout"),SavedLayout);
+    if (SavedLayout != LayoutKey) return false; // Node IDs can change after a new calculation.
+    // The folded r1 layout is retired; never replay its camera on the new layout.
+    bool WasFolded = false;
+    if (Root->TryGetBoolField(TEXT("compact"),WasFolded) && WasFolded) return false;
+    bSpaciousLayout = false;
+    Root->TryGetBoolField(TEXT("spacious"),bSpaciousLayout);
+    Pan=FVector2D(X,Y); Zoom=static_cast<float>(Z);
+    const TArray<TSharedPtr<FJsonValue>>* Offsets=nullptr;
+    if (Plan.IsValid() && Root->TryGetArrayField(TEXT("offsets"),Offsets) && Offsets && Offsets->Num()<=Plan->Nodes.Num())
+    {
+        for (const auto& Value : *Offsets)
+        {
+            const TSharedPtr<FJsonObject>* Node=nullptr;
+            if (!Value.IsValid() || !Value->TryGetObject(Node) || !Node || !Node->IsValid()) continue;
+            double Id=0,DX=0,DY=0;
+            if (!(*Node)->TryGetNumberField(TEXT("id"),Id) || !(*Node)->TryGetNumberField(TEXT("x"),DX)
+                || !(*Node)->TryGetNumberField(TEXT("y"),DY) || !FMath::IsFinite(Id) || Id<0 || Id>MAX_int32
+                || Id!=static_cast<int32>(Id) || !FMath::IsFinite(DX) || !FMath::IsFinite(DY)
+                || FMath::Abs(DX)>1e7 || FMath::Abs(DY)>1e7) continue;
+            const int32 NodeId=static_cast<int32>(Id);
+            if (Plan->Nodes.ContainsByPredicate([NodeId](const FSFPPlanNode& N){return N.Id==NodeId;}))
+                ManualNodeOffsets.Add(NodeId,FVector2D(DX,DY));
+        }
+    }
+    return true;
+}
+
+void SSFPGraphPanel::ForgetLocalView()
+{
+    if (GConfig && !ViewSection.IsEmpty()) GConfig->EmptySection(*ViewSection,GGameUserSettingsIni);
+    bViewportReady=false; ManualNodeOffsets.Reset();
 }

@@ -1,4 +1,5 @@
 #include "SFPResourceNodeInventory.h"
+#include "SFPResourcePurity.h"
 
 #include "Buildables/FGBuildableResourceExtractor.h"
 #include "Dom/JsonObject.h"
@@ -40,36 +41,9 @@ namespace
 
 	int32 ReadPurityIndex(const AFGResourceNode* Node)
 	{
-		if (!IsValid(Node)) return INDEX_NONE;
-		const FProperty* Property = Node->GetClass()->FindPropertyByName(TEXT("mPurity"));
-		if (Property == nullptr) return INDEX_NONE;
-
-		FString Value;
-		Property->ExportTextItem_Direct(
-			Value,
-			Property->ContainerPtrToValuePtr<void>(Node),
-			nullptr,
-			const_cast<AFGResourceNode*>(Node),
-			PPF_None);
-		if (Value.Contains(TEXT("Impure"), ESearchCase::IgnoreCase)
-			|| Value.Contains(TEXT("Unrein"), ESearchCase::IgnoreCase)) return 0;
-		if (Value.Contains(TEXT("Normal"), ESearchCase::IgnoreCase)) return 1;
-		if (Value.Contains(TEXT("Pure"), ESearchCase::IgnoreCase)
-			|| Value.Contains(TEXT("Rein"), ESearchCase::IgnoreCase)) return 2;
-
-		if (const FNumericProperty* Numeric = CastField<FNumericProperty>(Property))
-		{
-			const void* ValuePtr = Property->ContainerPtrToValuePtr<void>(Node);
-			const int64 Raw = Numeric->GetSignedIntPropertyValue(ValuePtr);
-			return Raw >= 0 && Raw <= 2 ? static_cast<int32>(Raw) : INDEX_NONE;
-		}
-		if (const FEnumProperty* Enum = CastField<FEnumProperty>(Property))
-		{
-			const void* ValuePtr = Property->ContainerPtrToValuePtr<void>(Node);
-			const int64 Raw = Enum->GetUnderlyingProperty()->GetSignedIntPropertyValue(ValuePtr);
-			return Raw >= 0 && Raw <= 2 ? static_cast<int32>(Raw) : INDEX_NONE;
-		}
-		return INDEX_NONE;
+		return IsValid(Node)
+			? SFPResourcePurity::ToPlannerIndex(Node->GetResourcePurity())
+			: INDEX_NONE;
 	}
 
 	bool IsExtractorCandidate(const AActor* Actor)

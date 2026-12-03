@@ -2,7 +2,7 @@
 
 #include "CoreMinimal.h"
 
-/** Consistent, compact German/English number formatting for all visible planner text. */
+/** Consistent, compact game-culture number formatting for all visible planner text. */
 class SFPFACTORYPLANNER_API FSFPNumberFormatting
 {
 public:

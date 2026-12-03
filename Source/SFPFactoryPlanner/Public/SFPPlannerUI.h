@@ -9,6 +9,7 @@ class AFGPlayerController;
 class SFPFACTORYPLANNER_API FSFPPlannerUI
 {
 public:
+	static void RefreshBuildProgress(AFGPlayerController* PlayerController);
 	static bool Open(AFGPlayerController* PlayerController, FString& OutError);
 	static bool Close(AFGPlayerController* PlayerController);
 	static bool IsOpen(const AFGPlayerController* PlayerController);

@@ -1,4 +1,7 @@
 #include "SFPPlannerPersistence.h"
+#include "SFPProductionBoost.h"
+#include "SFPPlanGraphValidation.h"
+#include "Misc/SecureHash.h"
 
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
@@ -11,7 +14,7 @@
 
 namespace
 {
-	constexpr int32 SFPPlanFileSchemaVersion = 9;
+	constexpr int32 SFPPlanFileSchemaVersion = 12;
 	constexpr int32 SFPMaxPlanNameLength = 80;
 	constexpr int32 SFPMaxSharedPlans = 100;
 	constexpr int32 SFPMaxSharedPlanNodes = 5000;
@@ -37,9 +40,15 @@ namespace
 	TSharedRef<FJsonObject> PersistedNodeToJson(const FSFPPlanNode& Node)
 	{
 		TSharedRef<FJsonObject> Json = MakeShared<FJsonObject>();
+        Json->SetNumberField(TEXT("byproductGroup"), Node.ByproductGroup);
+        Json->SetStringField(TEXT("byproductSourceName"), Node.ByproductSourceName);
 		Json->SetNumberField(TEXT("id"), Node.Id);
 		Json->SetNumberField(TEXT("type"), static_cast<uint8>(Node.Type));
 		Json->SetBoolField(TEXT("completed"), Node.bCompleted);
+		Json->SetNumberField(TEXT("observedBuildCount"), Node.ObservedBuildCount);
+		Json->SetNumberField(TEXT("manualBuildCorrection"), Node.ManualBuildCorrection);
+		Json->SetBoolField(TEXT("buildProgressInitialized"), Node.bBuildProgressInitialized);
+		Json->SetBoolField(TEXT("includeExistingBuilds"), Node.bIncludeExistingBuilds);
 		Json->SetNumberField(TEXT("depth"), Node.Depth);
 		Json->SetStringField(TEXT("title"), Node.Title);
 		Json->SetStringField(TEXT("detail"), Node.Detail);
@@ -52,10 +61,14 @@ namespace
 		Json->SetNumberField(TEXT("fullClockMachineCount"), Node.FullClockMachineCount);
 		Json->SetNumberField(TEXT("configuredClockPercent"), Node.ConfiguredClockPercent);
 		Json->SetNumberField(TEXT("partialClockPercent"), Node.PartialClockPercent);
+		Json->SetNumberField(TEXT("alternativeMaxClockPercent"), Node.AlternativeMaxClockPercent);
 		Json->SetNumberField(TEXT("maximumMachineCount"), Node.MaximumMachineCount);
 		Json->SetNumberField(TEXT("sourceCostMultiplier"), Node.SourceCostMultiplier);
 		Json->SetNumberField(TEXT("somersloopCount"), Node.SomersloopCount);
 		Json->SetNumberField(TEXT("productionBoost"), Node.ProductionBoost);
+		Json->SetBoolField(TEXT("overrideProductionBoost"), Node.bOverrideProductionBoost);
+		Json->SetBoolField(TEXT("balanceClocks"), Node.bBalanceClocks);
+		Json->SetNumberField(TEXT("balancedClockPercent"), Node.BalancedClockPercent);
 		Json->SetNumberField(TEXT("powerMW"), Node.PowerMW);
 		Json->SetBoolField(TEXT("fuelPowered"), Node.bFuelPowered);
 		Json->SetStringField(TEXT("fuelClassPath"), Node.FuelClassPath);
@@ -133,12 +146,21 @@ namespace
 		{
 			return false;
 		}
-		OutNode.Id = FMath::RoundToInt(Number);
+        OutNode.Id = FMath::RoundToInt(Number);
+        if (Json->TryGetNumberField(TEXT("byproductGroup"), Number) && IsFiniteInt32(Number))
+            OutNode.ByproductGroup = FMath::Clamp(FMath::RoundToInt(Number), 0, 1000000);
+        Json->TryGetStringField(TEXT("byproductSourceName"), OutNode.ByproductSourceName);
 		if (Json->TryGetNumberField(TEXT("type"), Number) && IsFiniteInt32(Number))
 		{
 			OutNode.Type = static_cast<ESFPPlanNodeType>(FMath::Clamp(FMath::RoundToInt(Number), 0, 7));
 		}
 		Json->TryGetBoolField(TEXT("completed"), OutNode.bCompleted);
+		if (Json->TryGetNumberField(TEXT("observedBuildCount"), Number) && IsFiniteInt32(Number))
+			OutNode.ObservedBuildCount = FMath::Clamp(FMath::RoundToInt(Number), 0, 1000000);
+		if (Json->TryGetNumberField(TEXT("manualBuildCorrection"), Number) && IsFiniteInt32(Number))
+			OutNode.ManualBuildCorrection = FMath::Clamp(FMath::RoundToInt(Number), -1000000, 1000000);
+		Json->TryGetBoolField(TEXT("buildProgressInitialized"), OutNode.bBuildProgressInitialized);
+		Json->TryGetBoolField(TEXT("includeExistingBuilds"), OutNode.bIncludeExistingBuilds);
 		if (Json->TryGetNumberField(TEXT("depth"), Number) && IsFiniteInt32(Number))
 		{
 			OutNode.Depth = FMath::Max(0, FMath::RoundToInt(Number));
@@ -160,6 +182,9 @@ namespace
 		}
 		Json->TryGetNumberField(TEXT("configuredClockPercent"), OutNode.ConfiguredClockPercent);
 		Json->TryGetNumberField(TEXT("partialClockPercent"), OutNode.PartialClockPercent);
+		Json->TryGetNumberField(TEXT("alternativeMaxClockPercent"), OutNode.AlternativeMaxClockPercent);
+		if (!FMath::IsFinite(OutNode.AlternativeMaxClockPercent) || OutNode.AlternativeMaxClockPercent < 0.0
+			|| OutNode.AlternativeMaxClockPercent > 100000.0) OutNode.AlternativeMaxClockPercent = 0.0;
 		Json->TryGetNumberField(TEXT("maximumMachineCount"), OutNode.MaximumMachineCount);
 		Json->TryGetNumberField(TEXT("sourceCostMultiplier"), OutNode.SourceCostMultiplier);
 		if (Json->TryGetNumberField(TEXT("somersloopCount"), Number) && IsFiniteInt32(Number))
@@ -167,6 +192,11 @@ namespace
 			OutNode.SomersloopCount = FMath::Max(0, FMath::RoundToInt(Number));
 		}
 		Json->TryGetNumberField(TEXT("productionBoost"), OutNode.ProductionBoost);
+		Json->TryGetBoolField(TEXT("overrideProductionBoost"), OutNode.bOverrideProductionBoost);
+		Json->TryGetBoolField(TEXT("balanceClocks"), OutNode.bBalanceClocks);
+		Json->TryGetNumberField(TEXT("balancedClockPercent"), OutNode.BalancedClockPercent);
+		if (!FMath::IsFinite(OutNode.BalancedClockPercent) || OutNode.BalancedClockPercent < 0.0
+			|| OutNode.BalancedClockPercent > OutNode.ConfiguredClockPercent) OutNode.BalancedClockPercent = 0.0;
 		Json->TryGetNumberField(TEXT("powerMW"), OutNode.PowerMW);
 		Json->TryGetBoolField(TEXT("fuelPowered"), OutNode.bFuelPowered);
 		Json->TryGetStringField(TEXT("fuelClassPath"), OutNode.FuelClassPath);
@@ -274,6 +304,7 @@ namespace
 			Plan.TargetRatePerMinute,
 			Plan.TotalEquivalentMachines,
 			Plan.TotalBasePowerMW,
+            Plan.ByproductGrossPowerMW,
 			Plan.RequestedNetPowerMW,
 			Plan.PowerReservePercent,
 			Plan.GeneratorBasePowerMW,
@@ -334,6 +365,7 @@ namespace
 				|| !FMath::IsFinite(Node.RatePerMinute)
 				|| !FMath::IsFinite(Node.MachineCount)
 				|| !FMath::IsFinite(Node.ConfiguredClockPercent)
+				|| !FMath::IsFinite(Node.AlternativeMaxClockPercent)
 				|| !FMath::IsFinite(Node.PartialClockPercent)
 				|| !FMath::IsFinite(Node.MaximumMachineCount)
 				|| !FMath::IsFinite(Node.SourceCostMultiplier)
@@ -346,6 +378,7 @@ namespace
 				|| Node.BuiltMachineCount < 0 || Node.BuiltMachineCount > 1000000
 				|| Node.FullClockMachineCount < 0 || Node.FullClockMachineCount > 1000000
 				|| Node.ConfiguredClockPercent < 0.0 || Node.ConfiguredClockPercent > 100000.0
+				|| Node.AlternativeMaxClockPercent < 0.0 || Node.AlternativeMaxClockPercent > 100000.0
 				|| Node.PartialClockPercent < 0.0 || Node.PartialClockPercent > 100000.0
 				|| Node.MaximumMachineCount < 0.0 || Node.MaximumMachineCount > 1.0e9
 				|| Node.SourceCostMultiplier < 0.001 || Node.SourceCostMultiplier > 1.0e9
@@ -491,6 +524,15 @@ namespace
 
 		TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
 		Root->SetNumberField(TEXT("schemaVersion"), SFPPlanFileSchemaVersion);
+		Root->SetBoolField(TEXT("buildListVisible"), Plan.bBuildListVisible);
+		Root->SetStringField(TEXT("buildProjectId"), Plan.BuildProjectId);
+		Root->SetBoolField(TEXT("buildProjectStarted"), Plan.bBuildProjectStarted);
+		Root->SetBoolField(TEXT("hasBuildArea"), Plan.bHasBuildArea);
+		Root->SetNumberField(TEXT("buildAreaX"), Plan.BuildAreaCenter.X);
+		Root->SetNumberField(TEXT("buildAreaY"), Plan.BuildAreaCenter.Y);
+		Root->SetNumberField(TEXT("buildAreaZ"), Plan.BuildAreaCenter.Z);
+		Root->SetNumberField(TEXT("buildAreaRadiusMeters"), Plan.BuildAreaRadiusMeters);
+		Root->SetNumberField(TEXT("buildListOpacity"), Plan.BuildListOpacity);
 		if (!PlanName.IsEmpty())
 		{
 			Root->SetStringField(TEXT("planName"), PlanName);
@@ -510,14 +552,17 @@ namespace
 			Root->SetStringField(TEXT("serverUpdatedBy"), SharedMetadata->UpdatedBy);
 			Root->SetStringField(TEXT("serverModifiedAtUtc"), SavedAt.ToIso8601());
 		}
+		Root->SetStringField(TEXT("viewStateId"), Plan.ViewStateId);
 		Root->SetStringField(TEXT("targetName"), Plan.TargetName);
 		Root->SetNumberField(TEXT("targetRatePerMinute"), Plan.TargetRatePerMinute);
 		Root->SetNumberField(TEXT("totalEquivalentMachines"), Plan.TotalEquivalentMachines);
 		Root->SetNumberField(TEXT("totalBasePowerMW"), Plan.TotalBasePowerMW);
 		Root->SetBoolField(TEXT("powerProductionPlan"), Plan.bPowerProductionPlan);
         Root->SetBoolField(TEXT("inputPlanning"), Plan.bInputPlanning);
+        Root->SetBoolField(TEXT("powerFromInputs"), Plan.bPowerFromInputs);
+        Root->SetBoolField(TEXT("powerAllowAdditionalInputs"), Plan.bPowerAllowAdditionalInputs);
         Root->SetBoolField(TEXT("inputFeasible"), Plan.bInputFeasible);
-        Root->SetStringField(TEXT("inputStatus"), Plan.bInputPlanning ? Plan.ErrorMessage : FString());
+        Root->SetStringField(TEXT("inputStatus"), (Plan.bInputPlanning || Plan.bPowerFromInputs) ? Plan.ErrorMessage : FString());
         TArray<TSharedPtr<FJsonValue>> Supplies;
         for (const auto& Supply : Plan.Supplies)
         {
@@ -525,6 +570,7 @@ namespace
             O->SetStringField(TEXT("path"), Supply.ItemClassPath);
             O->SetStringField(TEXT("name"), Supply.DisplayName);
             O->SetStringField(TEXT("form"), Supply.Form);
+            O->SetStringField(TEXT("supplementRecipe"), Supply.SupplementRecipeClassPath);
             O->SetNumberField(TEXT("lines"), Supply.Lines);
             O->SetNumberField(TEXT("rate"), Supply.RatePerLine);
             Supplies.Add(MakeShared<FJsonValueObject>(O));
@@ -576,6 +622,8 @@ namespace
 		Root->SetNumberField(TEXT("grossPowerMW"), Plan.GrossPowerMW);
 		Root->SetNumberField(TEXT("selfConsumptionPowerMW"), Plan.SelfConsumptionPowerMW);
 		Root->SetNumberField(TEXT("netPowerMW"), Plan.NetPowerMW);
+        Root->SetNumberField(TEXT("byproductGrossPowerMW"), Plan.ByproductGrossPowerMW);
+        Root->SetNumberField(TEXT("byproductGeneratorCount"), Plan.ByproductGeneratorCount);
 		Root->SetNumberField(TEXT("reservePowerMW"), Plan.ReservePowerMW);
 		Root->SetNumberField(TEXT("fuelRatePerMinute"), Plan.FuelRatePerMinute);
 		Root->SetStringField(TEXT("supplementalItemClassPath"), Plan.SupplementalItemClassPath);
@@ -599,6 +647,7 @@ namespace
 		Root->SetStringField(TEXT("selectedConveyorDisplayName"), Plan.SelectedConveyorDisplayName);
 		Root->SetNumberField(TEXT("selectedConveyorCapacityPerMinute"), Plan.SelectedConveyorCapacityPerMinute);
 		Root->SetStringField(TEXT("selectedConveyorLiftClassPath"), Plan.SelectedConveyorLiftClassPath);
+        Root->SetStringField(TEXT("selectedPipelineClassPath"), Plan.SelectedPipelineClassPath);
 		Root->SetStringField(TEXT("selectedConveyorLiftDisplayName"), Plan.SelectedConveyorLiftDisplayName);
 		Root->SetNumberField(TEXT("selectedConveyorLiftCapacityPerMinute"), Plan.SelectedConveyorLiftCapacityPerMinute);
 
@@ -663,7 +712,12 @@ namespace
 		{
 			TSharedRef<FJsonObject> Settings = MakeShared<FJsonObject>();
 			Settings->SetNumberField(TEXT("clockPercent"), Pair.Value.ClockPercent);
+			Settings->SetBoolField(TEXT("manualClock"), Pair.Value.bManualClock);
+			Settings->SetBoolField(TEXT("autoOverclock"), Pair.Value.bAutoOverclock);
 			Settings->SetNumberField(TEXT("somersloopCount"), Pair.Value.SomersloopCount);
+			Settings->SetBoolField(TEXT("overrideProductionBoost"), SFPProductionBoost::UsesOverride(Pair.Value));
+			Settings->SetNumberField(TEXT("productionBoostOverride"), SFPProductionBoost::ValidOverride(Pair.Value.ProductionBoostOverride) ? Pair.Value.ProductionBoostOverride : 1.0);
+			Settings->SetBoolField(TEXT("balanceClocks"), Pair.Value.bBalanceClocks);
 			Settings->SetStringField(TEXT("fuelClassPath"), Pair.Value.FuelClassPath);
 			MachineSettings->SetObjectField(Pair.Key, Settings);
 		}
@@ -796,17 +850,38 @@ namespace
 			}
 		}
 
-		TSharedPtr<FSFPPlanResult> Plan = MakeShared<FSFPPlanResult>();
+        TSharedPtr<FSFPPlanResult> Plan = MakeShared<FSFPPlanResult>();
+        Root->TryGetStringField(TEXT("viewStateId"), Plan->ViewStateId);
+        FGuid ViewGuid;
+        if (!FGuid::ParseExact(Plan->ViewStateId, EGuidFormats::Digits, ViewGuid))
+            Plan->ViewStateId = FMD5::HashAnsiString(*JsonText); // Stable migration for old snapshots.
 		double SummaryNumber = 0.0;
 		Plan->bSuccess = true;
+		Root->TryGetBoolField(TEXT("buildListVisible"), Plan->bBuildListVisible);
+        Root->TryGetStringField(TEXT("buildProjectId"), Plan->BuildProjectId);
+        Root->TryGetBoolField(TEXT("buildProjectStarted"), Plan->bBuildProjectStarted);
+        FGuid ProjectGuid;
+        if (!FGuid::ParseExact(Plan->BuildProjectId, EGuidFormats::Digits, ProjectGuid))
+        { Plan->BuildProjectId.Empty(); Plan->bBuildProjectStarted = false; }
+		Root->TryGetBoolField(TEXT("hasBuildArea"), Plan->bHasBuildArea);
+		Root->TryGetNumberField(TEXT("buildAreaX"), Plan->BuildAreaCenter.X);
+		Root->TryGetNumberField(TEXT("buildAreaY"), Plan->BuildAreaCenter.Y);
+		Root->TryGetNumberField(TEXT("buildAreaZ"), Plan->BuildAreaCenter.Z);
+		if (Plan->BuildAreaCenter.ContainsNaN()) { Plan->BuildAreaCenter = FVector::ZeroVector; Plan->bHasBuildArea = false; }
+		if (Root->TryGetNumberField(TEXT("buildAreaRadiusMeters"), SummaryNumber) && FMath::IsFinite(SummaryNumber))
+			Plan->BuildAreaRadiusMeters = FMath::Clamp(SummaryNumber, 50.0, 5000.0);
+		if (Root->TryGetNumberField(TEXT("buildListOpacity"), SummaryNumber) && FMath::IsFinite(SummaryNumber))
+			Plan->BuildListOpacity = FMath::Clamp(SummaryNumber, 0.0, 0.85);
 		Root->TryGetStringField(TEXT("targetName"), Plan->TargetName);
 		Root->TryGetNumberField(TEXT("targetRatePerMinute"), Plan->TargetRatePerMinute);
 		Root->TryGetNumberField(TEXT("totalEquivalentMachines"), Plan->TotalEquivalentMachines);
 		Root->TryGetNumberField(TEXT("totalBasePowerMW"), Plan->TotalBasePowerMW);
 		Root->TryGetBoolField(TEXT("powerProductionPlan"), Plan->bPowerProductionPlan);
         Root->TryGetBoolField(TEXT("inputPlanning"), Plan->bInputPlanning);
+        Root->TryGetBoolField(TEXT("powerFromInputs"), Plan->bPowerFromInputs);
+        Root->TryGetBoolField(TEXT("powerAllowAdditionalInputs"), Plan->bPowerAllowAdditionalInputs);
         Root->TryGetBoolField(TEXT("inputFeasible"), Plan->bInputFeasible);
-        if (Plan->bInputPlanning) Root->TryGetStringField(TEXT("inputStatus"), Plan->ErrorMessage);
+        if (Plan->bInputPlanning || Plan->bPowerFromInputs) Root->TryGetStringField(TEXT("inputStatus"), Plan->ErrorMessage);
         const TArray<TSharedPtr<FJsonValue>>* InputValues = nullptr;
         if (Root->TryGetArrayField(TEXT("inputSupplies"), InputValues))
         {
@@ -821,6 +896,9 @@ namespace
                     { OutError = TEXT("Ungültige Eingangsmenge."); return nullptr; }
                 Supply.Lines = static_cast<int32>(Lines);
                 O->TryGetStringField(TEXT("name"), Supply.DisplayName); O->TryGetStringField(TEXT("form"), Supply.Form);
+                O->TryGetStringField(TEXT("supplementRecipe"), Supply.SupplementRecipeClassPath);
+                if(Supply.SupplementRecipeClassPath.Len()>2048){OutError=TEXT("Ungültiger Ergänzungs-Rezeptpfad.");return nullptr;}
+                if(!Supply.SupplementRecipeClassPath.IsEmpty()) Plan->SupplementedInputPaths.Add(Supply.ItemClassPath);
                 Plan->Supplies.Add(Supply);
                 Plan->SuppliedInputRates.FindOrAdd(Supply.ItemClassPath) += Supply.Lines * Supply.RatePerLine;
             }
@@ -844,6 +922,8 @@ namespace
                 if (Fixed) Plan->FixedOutputRates.Add(Target.ItemClassPath, Target.RatePerMinute);
             }
         }
+        if (Plan->bPowerFromInputs && (!Plan->bPowerProductionPlan || Plan->bInputPlanning || Plan->Supplies.IsEmpty()))
+            { OutError = TEXT("Eingangsbasierter Stromplan unvollständig."); return nullptr; }
         if (Plan->bInputPlanning && (Plan->Supplies.IsEmpty() || Plan->InputPlanningTargets.IsEmpty()))
             { OutError = TEXT("Eingangsplan unvollständig."); return nullptr; }
 
@@ -902,6 +982,13 @@ namespace
 		Root->TryGetNumberField(TEXT("grossPowerMW"), Plan->GrossPowerMW);
 		Root->TryGetNumberField(TEXT("selfConsumptionPowerMW"), Plan->SelfConsumptionPowerMW);
 		Root->TryGetNumberField(TEXT("netPowerMW"), Plan->NetPowerMW);
+        Root->TryGetNumberField(TEXT("byproductGrossPowerMW"), Plan->ByproductGrossPowerMW);
+        double ByproductGenerators = 0;
+        if (Root->TryGetNumberField(TEXT("byproductGeneratorCount"), ByproductGenerators)
+            && IsFiniteInt32(ByproductGenerators) && ByproductGenerators >= 0)
+            Plan->ByproductGeneratorCount = FMath::RoundToInt(ByproductGenerators);
+        if (!FMath::IsFinite(Plan->ByproductGrossPowerMW) || Plan->ByproductGrossPowerMW < 0)
+        { OutError = TEXT("Ungültige Nebenprodukt-Stromleistung"); return nullptr; }
 		Root->TryGetNumberField(TEXT("reservePowerMW"), Plan->ReservePowerMW);
 		Root->TryGetNumberField(TEXT("fuelRatePerMinute"), Plan->FuelRatePerMinute);
 		Root->TryGetStringField(TEXT("supplementalItemClassPath"), Plan->SupplementalItemClassPath);
@@ -933,6 +1020,7 @@ namespace
 		Root->TryGetStringField(TEXT("selectedConveyorDisplayName"), Plan->SelectedConveyorDisplayName);
 		Root->TryGetNumberField(TEXT("selectedConveyorCapacityPerMinute"), Plan->SelectedConveyorCapacityPerMinute);
 		Root->TryGetStringField(TEXT("selectedConveyorLiftClassPath"), Plan->SelectedConveyorLiftClassPath);
+        Root->TryGetStringField(TEXT("selectedPipelineClassPath"), Plan->SelectedPipelineClassPath);
 		Root->TryGetStringField(TEXT("selectedConveyorLiftDisplayName"), Plan->SelectedConveyorLiftDisplayName);
 		Root->TryGetNumberField(TEXT("selectedConveyorLiftCapacityPerMinute"), Plan->SelectedConveyorLiftCapacityPerMinute);
 
@@ -962,6 +1050,7 @@ namespace
 			{
 				Plan->Nodes.Add(MoveTemp(Node));
 			}
+            else { OutError=TEXT("Gespeicherter Plan enthält einen beschädigten Grapheneintrag."); return nullptr; }
 		}
 
 		const TArray<TSharedPtr<FJsonValue>>* EdgeValues = nullptr;
@@ -977,6 +1066,7 @@ namespace
 			{
 				Plan->Edges.Add(MoveTemp(Edge));
 			}
+            else { OutError=TEXT("Gespeicherter Plan enthält einen beschädigten Grapheneintrag."); return nullptr; }
 		}
 
 		// Schema 1/2 stored only one summary target. Reconstruct target rows from
@@ -1096,6 +1186,18 @@ namespace
 				if (!SettingsJson.IsValid()) continue;
 				FSFPMachinePlanSettings Settings;
 				SettingsJson->TryGetNumberField(TEXT("clockPercent"), Settings.ClockPercent);
+				// Older plans contain UI-created 100% entries, not explicit edits.
+				Settings.bManualClock = FMath::Abs(Settings.ClockPercent - 100.0) > 1e-9;
+				SettingsJson->TryGetBoolField(TEXT("manualClock"), Settings.bManualClock);
+				SettingsJson->TryGetBoolField(TEXT("autoOverclock"), Settings.bAutoOverclock);
+				SettingsJson->TryGetBoolField(TEXT("balanceClocks"), Settings.bBalanceClocks);
+				SettingsJson->TryGetBoolField(TEXT("overrideProductionBoost"), Settings.bOverrideProductionBoost);
+				SettingsJson->TryGetNumberField(TEXT("productionBoostOverride"), Settings.ProductionBoostOverride);
+				if (!SFPProductionBoost::ValidOverride(Settings.ProductionBoostOverride))
+				{
+					Settings.bOverrideProductionBoost = false;
+					Settings.ProductionBoostOverride = 1.0;
+				}
 				double SloopNumber = 0.0;
 				if (SettingsJson->TryGetNumberField(TEXT("somersloopCount"), SloopNumber) && IsFiniteInt32(SloopNumber))
 				{
@@ -1173,6 +1275,11 @@ namespace
 			OutError = TEXT("Gespeicherter Produktionsplan ist leer oder beschädigt");
 			return nullptr;
 		}
+        if(SFPPlanGraphValidation::Check(Plan->Nodes,Plan->Edges)!=SFPPlanGraphValidation::Error::None)
+        {
+            OutError=TEXT("Gespeicherter Plan enthält ungültige Knoten-IDs, Verbindungen oder Zahlenwerte.");
+            return nullptr;
+        }
 		return Plan;
 	}
 

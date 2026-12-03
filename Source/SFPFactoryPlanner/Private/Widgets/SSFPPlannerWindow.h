@@ -15,6 +15,10 @@ class FSFPPlannerSolver;
 class SSFPGraphPanel;
 class SWidgetSwitcher;
 class SVerticalBox;
+class IMenu;
+class SScrollBox;
+class SSearchBox;
+class SComboButton;
 
 struct FSFPInputBudgetOption
 {
@@ -57,6 +61,8 @@ public:
 		SLATE_EVENT(FSimpleDelegate, OnClose)
 	SLATE_END_ARGS()
 
+	void RefreshBuildProgress();
+    void SavePresentationState();
 	virtual ~SSFPPlannerWindow() override;
 	void Construct(const FArguments& InArgs);
 	void ReceiveSharedPlanCatalog(const TArray<FSFPSharedPlanSummary>& Plans, const FString& Error);
@@ -78,6 +84,29 @@ public:
 	virtual FReply OnKeyDown(const FGeometry& MyGeometry, const FKeyEvent& InKeyEvent) override;
 
 private:
+    int32 PlannerUIScalePercent = 0; // 0 = automatic; local presentation only
+    TSharedPtr<SComboButton> PlannerUIScaleMenu;
+    float GetPlannerUIScale() const;
+    FText GetPlannerUIScaleText() const;
+    TSharedRef<SWidget> BuildPlannerUIScaleMenu();
+    FString MachineSettingsSearch;
+    TSet<FString> ExpandedMachineSettings;
+    TSet<FString> ExpandedAdvancedSettings;
+    FString PendingDeleteFile;
+    int64 PendingDeleteRevision = 0;
+    bool HasPendingCalculation() const;
+    bool bPowerFromInputs = false;
+    bool bPowerAllowAdditionalInputs = false;
+    bool bPowerInputsDirty = false;
+    TArray<TSharedPtr<FSFPPlanSupply>> PowerSupplies;
+    TSharedPtr<SVerticalBox> PowerSupplyRows;
+    TArray<TSharedPtr<FSFPProductOption>> PowerSupplyOptions;
+    TSharedPtr<FSFPProductOption> SelectedPowerSupply;
+    TSharedPtr<SComboBox<TSharedPtr<FSFPProductOption>>> PowerSupplyCombo;
+    TSharedRef<SWidget> BuildPowerSupplyControls();
+    void RefreshPowerSupplyRows();
+    void FilterPowerSupplies(const FText& Search);
+    FReply HandleCalculatePowerFromInputs();
     bool bInputPlanning = false;
     bool bShowProductSearch = true;
     TSharedPtr<SVerticalBox> SupplyRows;
@@ -87,14 +116,16 @@ private:
     void CaptureInputPlanning(FSFPPlanResult& Plan) const;
     TSharedPtr<FSFPPlanResult> SolveAvailableInputs(const TArray<FSFPPlanTarget>& Targets);
 	void RefreshProducts();
-	void RefreshTransportChoices(const FString& PreferredConveyorPath = FString(), const FString& PreferredLiftPath = FString());
+	void RefreshTransportChoices(const FString& PreferredConveyorPath = FString(), const FString& PreferredLiftPath = FString(), const FString& PreferredPipePath = FString());
 	void RefreshPowerChoices(
 		const FString& PreferredGeneratorPath = FString(),
 		const FString& PreferredFuelPath = FString());
 	void HandleSearchChanged(const FText& NewText);
 	void HandleOnlyAvailableChanged(ECheckBoxState NewState);
 	void HandleConveyorSelected(TSharedPtr<FSFPTransportChoice> Choice, ESelectInfo::Type SelectInfo);
-	void HandleConveyorLiftSelected(TSharedPtr<FSFPTransportChoice> Choice, ESelectInfo::Type SelectInfo);
+	void HandlePipelineSelected(TSharedPtr<FSFPTransportChoice> Choice, ESelectInfo::Type SelectInfo);
+    FText GetSelectedPipelineText() const;
+    void HandleConveyorLiftSelected(TSharedPtr<FSFPTransportChoice> Choice, ESelectInfo::Type SelectInfo);
 	void HandlePowerGeneratorSelected(TSharedPtr<FSFPPowerGeneratorOption> Choice, ESelectInfo::Type SelectInfo);
 	void HandlePowerFuelSelected(TSharedPtr<FSFPPowerFuelOption> Choice, ESelectInfo::Type SelectInfo);
 	TSharedRef<SWidget> HandleGenerateTransportWidget(TSharedPtr<FSFPTransportChoice> Choice);
@@ -131,6 +162,12 @@ private:
 	FReply HandleLoadSavedPlan();
 	FReply HandleDeleteSavedPlan();
 	FReply HandleTogglePlanScope();
+    void SetGraphPlan(const TSharedPtr<FSFPPlanResult>& Plan);
+    void RestoreViewTab();
+    FString LocalViewUserKey() const;
+    FReply HandleNewProject();
+    bool bConfirmNewProject = false;
+    TSharedPtr<SSearchBox> ProductSearchBox;
 	FReply HandleClose();
 	FReply HandleBeginHotkeyCapture();
 	FReply HandleDisableHotkey();
@@ -145,6 +182,37 @@ private:
 	TSharedRef<SWidget> BuildPowerTab();
 	TSharedRef<SWidget> BuildMachinesTab();
 	TSharedRef<SWidget> BuildResourcesTab();
+    TSharedRef<SWidget> BuildByproductsTab();
+    FReply RefreshByproducts();
+    bool bByproductActionPending = false;
+    FReply ApplyByproductSelection(const FString& RecipePath, bool bPower);
+    FReply CommitByproductSelection(const FString& RecipePath, bool bPower);
+    FReply PreviewByproductSelection(const FSFPByproductSuggestion& Suggestion, bool bPower);
+    bool bByproductPowerPreview = false;
+    FString ByproductFilter;
+    TSharedPtr<SEditableTextBox> ByproductSearchBox;
+    void RenderByproducts();
+    void RenderByproductsInto(const TSharedPtr<SVerticalBox>& Rows, bool bGraph);
+    void OpenGraphByproductSuggestions(int32 NodeId, FVector2D ScreenPosition);
+    void OpenGraphRecipes(int32 NodeId, FVector2D ScreenPosition);
+    void RenderGraphRecipePreview();
+    FReply ApplyGraphRecipe();
+    TSharedPtr<SVerticalBox> GraphRecipePreviewRows;
+    TWeakPtr<FSFPPlanResult> GraphRecipeBase;
+    FString GraphRecipeItem, GraphRecipeSelected;
+    int32 GraphRecipeNodeId = INDEX_NONE;
+    TSharedPtr<SVerticalBox> GraphByproductRows;
+    TSharedPtr<SScrollBox> GraphByproductScroll;
+    TWeakPtr<IMenu> GraphByproductMenu;
+    FString GraphByproductItem;
+    TSharedPtr<SVerticalBox> ByproductRows;
+    TSharedPtr<SScrollBox> ByproductScroll;
+    TArray<FSFPByproductSuggestion> ByproductSuggestions;
+    TSharedPtr<FSFPPlanResult> ByproductPreview;
+    FString ByproductPreviewRecipe;
+    FString ByproductMessage;
+    int32 ByproductPage = 0;
+    int32 GraphByproductPage = 0;
 	TSharedRef<SWidget> BuildGraphTab();
 	TOptional<double> GetTargetRate() const;
 	void HandleTargetRateChanged(double NewValue);
@@ -175,6 +243,7 @@ private:
 	double EstimateMaximumPowerCalculationSeconds() const;
 	FText GetStatusText() const;
 	FText GetPowerSummaryText() const;
+    FString BuildPowerInputReport(const FSFPPlanResult& Plan) const;
 	bool IsPowerPlanRequestDirty() const;
 	FText GetMachineSummaryText() const;
 	FText GetResourceSummaryText() const;
@@ -210,6 +279,9 @@ private:
 	int32 MachineGuidanceState = 0; // Idle, needs calculation, calculated, saved.
 	TArray<TSharedPtr<FSFPTransportChoice>> ConveyorChoices;
 	TArray<TSharedPtr<FSFPTransportChoice>> ConveyorLiftChoices;
+    TArray<TSharedPtr<FSFPTransportChoice>> PipelineChoices;
+    TSharedPtr<FSFPTransportChoice> SelectedPipeline;
+    TSharedPtr<SComboBox<TSharedPtr<FSFPTransportChoice>>> PipelineCombo;
 	TSharedPtr<FSFPTransportChoice> SelectedConveyor;
 	TSharedPtr<FSFPTransportChoice> SelectedConveyorLift;
 	TSharedPtr<SComboBox<TSharedPtr<FSFPTransportChoice>>> ConveyorCombo;

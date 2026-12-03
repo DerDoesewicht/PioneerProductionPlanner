@@ -1,3 +1,37 @@
+# Pioneer Production Planner 1.9.1
+
+## Deutsch
+
+- Planung aus verfügbaren Eingängen für Produktion und Strom, einschließlich zusätzlicher gewählter Umwandlungsrezepte und gemeinsamer Materiallimits.
+- Eigene Produktionsmultiplikatoren für modifizierte Somersloops sowie gleichmäßig verteilte Maschinentakte.
+- Nebenprodukt-Verarbeitung als Produktions- oder Stromzweig mit gemeinsamer Budgetprüfung.
+- UI-Kataloge für 13 Sprachen, native Gegenstandsnamen und lokalisierte Zahlenformate.
+- Größere Arbeitsbereich-Tabs und gespeicherte UI-Skalierung mit Automatik und 100–200%.
+- Optionaler PEP-Adapter für Roh-Biomass und deaktivierte Vanilla-Förderwege; Rezepte ohne Produktausgabe werden nicht als Hersteller angeboten.
+- Reinheit aus dem nativen Enum lesen: RP_Inpure wird nicht mehr als Pure erkannt.
+- Fördereinstellungen bleiben auch bei 0 zuweisbaren Minern erreichbar; Verfügbarkeitssteuerung für Ressourcen mit nur einer Reinheit.
+- Begrenzte Graph-Beschriftungen, Tooltip mit vollständigen Raten, größerer Lesbar-Zoom und passend bemessene Transport-Beschriftungen.
+- Neue deutsche und englische Screenshots für alle sieben Arbeitsbereiche und das Baulisten-HUD.
+- Culture.h-Include und Unreal-Reihenfolge der Includes korrigiert.
+- Compilerfehler durch missverständliche Einrückung in ApplyPlanToUI mit expliziten Schleifenklammern behoben.
+
+## English
+
+- Available-input planning for production and power, with selected supplemental conversion recipes and shared material limits.
+- Custom output multipliers for modded Somersloops and balanced machine clocks.
+- By-product production/power branches with shared-budget validation.
+- UI catalogs for 13 languages, native item names and localized number formatting.
+- Larger workspace tabs and saved Automatic/100–200% UI scaling.
+- Optional PEP adapter for Raw Biomass and disabled vanilla extractors; zero-output recipes are not offered as producers.
+- Native purity mapping prevents RP_Inpure from being counted as Pure.
+- Extraction controls remain available when no miner can be allocated; availability controls support single-purity resources.
+- Bounded graph labels, full-rate hover text, a larger Readable zoom and correctly sized transport label backgrounds.
+- New German and English screenshots covering all seven workspaces and the build HUD.
+- Fixed the Culture.h include and Unreal's matching-header-first include order.
+- Fixed misleading indentation in ApplyPlanToUI with explicit loop braces.
+
+---
+
 # Pioneer Production Planner 1.7.0
 
 ## Deutsch
