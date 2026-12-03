@@ -25,7 +25,7 @@ These checks do not compile the Unreal/Slate integration or exercise the real ga
 
 - The maintainer reported one built impure PEP node and one Impure node counted by the planner after the fix.
 - The maintainer's follow-up screenshot shows two impure sources allocated to two planned Miner Mk.1 buildings, producing 60 limestone/min in total at the configured base rate. The maintainer clarified that only one miner was already built; a planned building count is not an existing-building count.
-- After dismantling and rebuilding in the test save, the maintainer reported that the node availability list was correct. The source is based on the manually tested R2 build, with the include-order correction and a subsequent compiler-only brace/indentation fix; no additional occupancy patch was applied. The updated full Alpakit build still requires local verification. This is a limited manual check, not proof of complete PEP compatibility.
+- After dismantling and rebuilding in the test save, the maintainer reported that the node availability list was correct. The source is based on the manually tested R2 build, with the include-order correction and a subsequent compiler-only brace/indentation fix; no additional occupancy patch was applied. After applying the compiler fix, the maintainer reported that Alpakit had finished. No build log or target list accompanied that report, so it does not establish which packaging targets passed. This is a limited manual check, not proof of complete PEP compatibility.
 - No automated multiplayer, dedicated-server or complete PEP recipe-coverage test was performed here.
 
 ## Relevant manual checks
