@@ -1,3 +1,29 @@
+# Pioneer Production Planner 2.0.1 — Preview / Vorschau
+
+Testing is still in progress. This entry is not a release announcement. / Der Test läuft noch. Dieser Eintrag ist keine Veröffentlichungsbestätigung.
+
+## English
+
+- Draw serial manifolds and separate 2-way/3-way load-balancer trees; switching modes replaces the input topology.
+- Show independent row feeds with rates and tiers, without implying an over-capacity shared trunk.
+- Stabilise rounding at integer machine/transport boundaries while preserving actual capacity constraints.
+- Replace generic equal-supply wording with total rate, minimum line count and lane capacity. Focus the first row on expansion.
+- Source installer accepts the manually updated 2.0.1 descriptor and writes release fields as 2.0.1; internal version remains 2.
+- The cumulative package includes the six-step assistant, supply validation, smallest suitable belts, collapsible graph controls and improved local-player marker handling. The reported blank map still needs runtime confirmation.
+- Added twelve supplied English preview screenshots: all six assistant steps, planning, graph workspace, manifold, load balancer, reading mode and Project Area. Existing 1.9.1 images remain labelled as historical.
+
+## Deutsch
+
+- Serielle Manifolds und getrennte 1:2-/1:3-Load-Balancer-Bäume zeichnen; Umschalten ersetzt die Zuführungsdarstellung.
+- Eigene Reihenzuführungen mit Mengen und Stufen statt einer scheinbaren überlasteten Hauptleitung.
+- Ganzzahlige Maschinen-/Transportgrenzen gegen kleine Rundungsfehler absichern; echte Kapazitätsgrenzen erhalten.
+- Pauschale Gleichverteilung durch Gesamtrate, Mindestanzahl und Leitungskapazität ersetzen. Erste Reihe beim Öffnen fokussieren.
+- Quellinstaller akzeptiert die manuell auf 2.0.1 geänderte Version und schreibt die Release-Felder als 2.0.1; interne Version bleibt 2.
+- Das kumulative Paket enthält den sechsstufigen Assistenten, Zufuhrprüfung, kleinste passende Bänder, einklappbare Graph-Bedienung und verbesserte lokale Spielermarkierung. Die gemeldete leere Karte benötigt weiterhin einen Spieltest.
+- Zwölf bereitgestellte englische Vorschau-Screenshots ergänzt: alle sechs Assistentenschritte, Planung, Graph-Arbeitsbereich, Manifold, Load-Balancer, Lesemodus und Projektbereich. Vorhandene 1.9.1-Bilder bleiben als ältere Aufnahmen gekennzeichnet.
+
+---
+
 # Pioneer Production Planner 1.9.1
 
 ## Deutsch
@@ -79,3 +105,4 @@
 - Older plans remain loadable. Extensions saved before R3 have no grouping metadata; recalculate once and add processing again to obtain separate regions.
 - Power search considers up to eight steady, nonmodular generator variants at 100% clock. It produces a feasible suggestion, not a guaranteed global maximum.
 - Client and multiplayer server must both use **1.7.0**.
+
