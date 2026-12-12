@@ -6,7 +6,9 @@ Pioneer Production Planner verbindet Produktionsketten, Stromplanung und eine pe
 
 ## Vorschau 2.0.1 — Test läuft
 
-**2.0.0 ist veröffentlicht. 2.0.1 wird noch getestet und wird hier nicht als veröffentlicht oder vollständig abgenommen dargestellt.** Diese Vorschau beschreibt den überarbeiteten 2.x-Ablauf und die Änderungen aus Manifold Fix 1. Neue Spiel-Screenshots werden vorbereitet; die Bilder weiter unten sind ausdrücklich als ältere Oberfläche aus 1.9.1 gekennzeichnet.
+**2.0.0 ist veröffentlicht. 2.0.1 wird noch getestet und wird hier nicht als veröffentlicht oder vollständig abgenommen dargestellt.** Diese Vorschau beschreibt den überarbeiteten 2.x-Ablauf und die Änderungen aus Manifold Fix 1. Die neuen Screenshots zeigen die englische Oberfläche der Vorschau. Verbleibende Aufnahmen aus 1.9.1 sind als ältere Oberfläche gekennzeichnet.
+
+![Planung und Assistent — Vorschau, englische Oberfläche](https://raw.githubusercontent.com/DerDoesewicht/PioneerProductionPlanner/66262d65ed74558ea22616f9a38410ab2bcb2394/screenshots/2.0.1/en/planning.png)
 
 ## Vom Produktionsziel bis zur Bau-Schrittliste
 
@@ -21,11 +23,17 @@ Pioneer Production Planner verbindet Produktionsketten, Stromplanung und eine pe
 
 60 Eisenplatten/min bedeutet laufende Produktion, nicht 60 Eisenplatten im Lager. Die Stromplanung bleibt ein eigener Arbeitsbereich.
 
+![Assistent: Produkte und Zielmenge — englische Oberfläche](https://raw.githubusercontent.com/DerDoesewicht/PioneerProductionPlanner/66262d65ed74558ea22616f9a38410ab2bcb2394/screenshots/2.0.1/en/assistant-step-1.png)
+
+[Alle sechs Schritte mit Screenshots](https://github.com/DerDoesewicht/PioneerProductionPlanner/blob/docs/2.0.1-preview/docs/SCREENSHOTS-2.0.1-DE-EN.md)
+
 ## Das kleinste passende Band verwenden
 
 Die gewählte Bandstufe ist eine Obergrenze. Jede geplante Bandverbindung erhält die kleinste passende verfügbare Stufe für ihre Menge; das Lift-Limit wird ebenfalls berücksichtigt. Für einen Maschinenabzweig mit 50/min genügt Mk.1.
 
 Die Zufuhrprüfung kontrolliert jede einzelne Eingangsleitung. Zwei Mk.2-Eingänge mit **je 240/min sind ungültig**; zwei mit **je 120/min liefern zusammen 240/min**. Für mehr Durchsatz brauchst du zusätzliche Leitungen oder eine höhere Stufe. Kompatible Mod-Transportstufen werden aus den Laufzeitdaten gelesen.
+
+![Zufuhr: zwei Leitungen mit je 120/min — englische Oberfläche](https://raw.githubusercontent.com/DerDoesewicht/PioneerProductionPlanner/66262d65ed74558ea22616f9a38410ab2bcb2394/screenshots/2.0.1/en/assistant-step-2.png)
 
 ## Manifold und Load-Balancer sind getrennte Modi
 
@@ -38,13 +46,25 @@ Die Zufuhrprüfung kontrolliert jede einzelne Eingangsleitung. Zwei Mk.2-Eingän
 
 Die Vorschau 2.0.1 zeichnet beide Verteilungen unterschiedlich und entfernt die irreführende pauschale Gleichverteilung aus den allgemeinen Transporthinweisen. Kleine Rundungsfehler an Maschinen-/Leitungsgrenzen erzeugen keine unnötigen Zusatzleitungen; echte Kapazitätsgrenzen gelten weiterhin.
 
+Die dargestellten Reihen und Taktraten sind Bauvorschläge. Zusätzliche Balancer-Maschinen ändern gespeicherte Baukosten und Stromsummen nicht automatisch; vor dem Bauen die vorgeschlagenen Einstellungen übernehmen und prüfen.
+
 Jede Reihe hat eine beschriftete Zufuhr und einen Ausgangssammler. Die Mengenaufteilung beschreibt die benötigte Versorgung; sie baut kein vorgelagertes Netz automatisch. Rohrdruck, Förderhöhe und Anlaufverhalten hängen vom tatsächlichen Aufbau ab. Band-Balancierung gilt nicht für Flüssigkeiten.
+
+**Manifold: eine 120/min-Reihe mit vier Schmelzöfen.** Englische Oberfläche.
+
+![Manifold: serielle Verteiler und 30/min-Abzweige](https://raw.githubusercontent.com/DerDoesewicht/PioneerProductionPlanner/66262d65ed74558ea22616f9a38410ab2bcb2394/screenshots/2.0.1/en/manifold.png)
+
+**Load-Balancer: dieselbe Reihe mit einem zweistufigen 1:2-Baum.** Englische Oberfläche.
+
+![Load-Balancer: unabhängige 30/min-Maschinenzuführungen](https://raw.githubusercontent.com/DerDoesewicht/PioneerProductionPlanner/66262d65ed74558ea22616f9a38410ab2bcb2394/screenshots/2.0.1/en/load-balancer.png)
 
 ## Mehr Platz für Graph und Bauplatz
 
 Navigation und Graph-Bedienung lassen sich einklappen; der Lesemodus schafft mehr Platz. Eine aufgeklappte Maschinengruppe zeigt Aufbau, Mengen und Bandstufen. Dabei wird die erste Reihe in die Ansicht geholt.
 
 Die Projektbereich-Vorschau ermittelt den aktuell gesteuerten lokalen Spieler, aktualisiert dessen Markierung und bietet **Zum Spieler**. Das Zentrieren verändert die gespeicherte Gebietsgrenze nicht. Der gemeldete Fall einer leeren Karte wird noch untersucht; die neue Spielererkennung ist keine bestätigte Lösung für jedes Kartenproblem.
+
+![Graph-Arbeitsbereich mit aufgeklapptem Load-Balancer — englische Oberfläche](https://raw.githubusercontent.com/DerDoesewicht/PioneerProductionPlanner/66262d65ed74558ea22616f9a38410ab2bcb2394/screenshots/2.0.1/en/graph-workspace.png)
 
 ## Nach deinen Zielen planen
 

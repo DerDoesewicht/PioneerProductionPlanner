@@ -12,7 +12,9 @@ Pioneer Production Planner brings production chains, power planning and a person
 
 ## 2.0.1 preview — testing in progress
 
-**2.0.0 is published. 2.0.1 is being tested and is not presented here as a released or fully validated build.** This preview documents the updated 2.x planning workflow and the Manifold Fix 1 changes. New in-game screenshots are being prepared; screenshots below are explicitly labelled as the older 1.9.1 interface.
+**2.0.0 is published. 2.0.1 is being tested and is not presented here as a released or fully validated build.** This preview documents the updated 2.x planning workflow and the Manifold Fix 1 changes. New screenshots show the English preview interface. Remaining 1.9.1 captures are labelled as the earlier interface.
+
+![Planning workspace and Assistant — preview](screenshots/2.0.1/en/planning.png)
 
 ## From a production goal to a build checklist
 
@@ -27,11 +29,17 @@ Open **Assistant**, beside **Project Area**, for six steps:
 
 A target such as 60 iron plates/min means continuous production, not 60 plates in storage. The production assistant does not replace the separate power-planning workspace.
 
+![Assistant: products and target rate](screenshots/2.0.1/en/assistant-step-1.png)
+
+[All six steps with screenshots](docs/SCREENSHOTS-2.0.1-DE-EN.md)
+
 ## Use the smallest suitable belt
 
 Your selected belt tier is a maximum. Each planned belt connection uses the smallest eligible tier that can carry its required rate, also respecting the lift limit. A 50/min machine branch can use Mk.1; it does not need your fastest unlocked belt.
 
 Supply validation checks each incoming line. Two Mk.2 inputs at **240/min each are invalid**; two at **120/min each supply 240/min total**. More capacity requires more physical lines or a higher tier. Compatible modded transport tiers are read from the runtime catalog.
+
+![Supply: two lines at 120/min each](screenshots/2.0.1/en/assistant-step-2.png)
 
 ## Manifold and Load Balancer are separate modes
 
@@ -44,13 +52,25 @@ Supply validation checks each incoming line. Two Mk.2 inputs at **240/min each a
 
 The 2.0.1 preview draws these as different topologies and removes the misleading equal-supply label from generic transport advice. It also handles tiny rounding errors at machine/line boundaries without ignoring real capacity limits.
 
+Row layouts and clocks are construction proposals. Extra balancer machines do not automatically change saved construction costs or power totals; apply and review the proposed settings before building.
+
 Each row has a labelled feed and output collector. Row allocation describes the required supply; it is not an automatically constructed upstream network. Pipe pressure, head lift and startup behaviour still depend on your actual build. Belt balancing does not apply to fluids.
+
+**Manifold: one 120/min row with four smelters.**
+
+![Manifold: sequential splitters and 30/min branches](screenshots/2.0.1/en/manifold.png)
+
+**Load Balancer: the same row with a two-level binary splitter tree.**
+
+![Load Balancer: independent 30/min machine feeds](screenshots/2.0.1/en/load-balancer.png)
 
 ## More space for the graph and build site
 
 Collapse navigation and graph controls, or use reading mode to give the graph more room. Expand a machine group to see its construction layout, rates and belt tiers; the first row is brought into view.
 
 The project-area preview resolves the current local player, refreshes the player marker and offers **Find player**. Recentring the view does not move the saved project boundary. The reported blank-map case is still under investigation; the new player handling is not a confirmed fix for every map issue.
+
+![Graph workspace with expanded load-balancer layout](screenshots/2.0.1/en/graph-workspace.png)
 
 ## Plan around your goals
 

@@ -10,7 +10,7 @@ Testing is still in progress. This entry is not a release announcement. / Der Te
 - Replace generic equal-supply wording with total rate, minimum line count and lane capacity. Focus the first row on expansion.
 - Source installer accepts the manually updated 2.0.1 descriptor and writes release fields as 2.0.1; internal version remains 2.
 - The cumulative package includes the six-step assistant, supply validation, smallest suitable belts, collapsible graph controls and improved local-player marker handling. The reported blank map still needs runtime confirmation.
-- New in-game screenshots pending; existing 1.9.1 images remain labelled as historical.
+- Added ten supplied English preview screenshots: all six assistant steps, planning, graph workspace, manifold and load balancer. Existing 1.9.1 images remain labelled as historical.
 
 ## Deutsch
 
@@ -20,7 +20,7 @@ Testing is still in progress. This entry is not a release announcement. / Der Te
 - Pauschale Gleichverteilung durch Gesamtrate, Mindestanzahl und Leitungskapazität ersetzen. Erste Reihe beim Öffnen fokussieren.
 - Quellinstaller akzeptiert die manuell auf 2.0.1 geänderte Version und schreibt die Release-Felder als 2.0.1; interne Version bleibt 2.
 - Das kumulative Paket enthält den sechsstufigen Assistenten, Zufuhrprüfung, kleinste passende Bänder, einklappbare Graph-Bedienung und verbesserte lokale Spielermarkierung. Die gemeldete leere Karte benötigt weiterhin einen Spieltest.
-- Neue Spiel-Screenshots folgen; vorhandene 1.9.1-Bilder bleiben als ältere Aufnahmen gekennzeichnet.
+- Zehn bereitgestellte englische Vorschau-Screenshots ergänzt: alle sechs Assistentenschritte, Planung, Graph-Arbeitsbereich, Manifold und Load-Balancer. Vorhandene 1.9.1-Bilder bleiben als ältere Aufnahmen gekennzeichnet.
 
 ---
 
