@@ -25,7 +25,7 @@ Pioneer Production Planner verbindet Produktionsketten, Stromplanung und eine pe
 
 ![Assistent: Produkte und Zielmenge — englische Oberfläche](https://raw.githubusercontent.com/DerDoesewicht/PioneerProductionPlanner/66262d65ed74558ea22616f9a38410ab2bcb2394/screenshots/2.0.1/en/assistant-step-1.png)
 
-[Alle sechs Schritte mit Screenshots](https://github.com/DerDoesewicht/PioneerProductionPlanner/blob/docs/2.0.1-preview/docs/SCREENSHOTS-2.0.1-DE-EN.md)
+[Alle sechs Schritte mit Screenshots](https://github.com/DerDoesewicht/PioneerProductionPlanner/blob/main/docs/SCREENSHOTS-2.0.1-DE-EN.md)
 
 ## Das kleinste passende Band verwenden
 

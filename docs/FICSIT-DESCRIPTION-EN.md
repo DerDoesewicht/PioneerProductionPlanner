@@ -25,7 +25,7 @@ A target such as 60 iron plates/min means continuous production, not 60 plates i
 
 ![Assistant: products and target rate](https://raw.githubusercontent.com/DerDoesewicht/PioneerProductionPlanner/66262d65ed74558ea22616f9a38410ab2bcb2394/screenshots/2.0.1/en/assistant-step-1.png)
 
-[All six steps with screenshots](https://github.com/DerDoesewicht/PioneerProductionPlanner/blob/docs/2.0.1-preview/docs/SCREENSHOTS-2.0.1-DE-EN.md)
+[All six steps with screenshots](https://github.com/DerDoesewicht/PioneerProductionPlanner/blob/main/docs/SCREENSHOTS-2.0.1-DE-EN.md)
 
 ## Use the smallest suitable belt
 
