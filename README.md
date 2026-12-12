@@ -68,7 +68,11 @@ Each row has a labelled feed and output collector. Row allocation describes the 
 
 Collapse navigation and graph controls, or use reading mode to give the graph more room. Expand a machine group to see its construction layout, rates and belt tiers; the first row is brought into view.
 
-The project-area preview resolves the current local player, refreshes the player marker and offers **Find player**. Recentring the view does not move the saved project boundary. The reported blank-map case is still under investigation; the new player handling is not a confirmed fix for every map issue.
+![Reading mode with navigation and controls hidden](screenshots/2.0.1/en/graph-reading.png)
+
+Project Area shows the game map and an editable boundary. **Show player** centres the view on the player marker without moving the saved boundary. In this capture, the cyan cross is labelled as the player position when the panel opened. **Apply** saves the drawn outline. The reported blank-map case on another player’s setup remains under investigation.
+
+![Project Area: map, editable boundary and player position on opening](screenshots/2.0.1/en/project-area.png)
 
 ![Graph workspace with expanded load-balancer layout](screenshots/2.0.1/en/graph-workspace.png)
 

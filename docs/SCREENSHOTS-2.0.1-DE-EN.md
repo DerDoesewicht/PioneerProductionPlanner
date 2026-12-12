@@ -54,10 +54,20 @@ Both captures show one four-smelter row at 100%, supplied with 120 ore/min. The 
 
 ![Graph workspace / Graph-Arbeitsbereich](../screenshots/2.0.1/en/graph-workspace.png)
 
-## Remaining captures / Noch offene Aufnahmen
+## Reading mode / Lesemodus
 
-- Project Area with a loaded map, boundary and local-player marker. / Projektbereich mit geladener Karte, Grenze und lokaler Spielermarkierung.
-- Reading mode with navigation and controls collapsed. The supplied graph workspace capture shows expanded controls. / Lesemodus mit eingeklappter Navigation und Bedienung. Die gelieferte Graph-Aufnahme zeigt ausgeklappte Bedienelemente.
-- German versions are optional; current preview captures use English. / Deutsche Aufnahmen sind optional; die Vorschau zeigt derzeit Englisch.
+Navigation and graph controls are hidden to give the production graph more room. This capture shows an overview; zoom in to inspect individual rates. / Navigation und Graph-Bedienung sind ausgeblendet. Die Aufnahme zeigt eine Übersicht; für einzelne Mengen in den Graphen hineinzoomen.
+
+![Reading mode / Lesemodus](../screenshots/2.0.1/en/graph-reading.png)
+
+## Project Area / Projektbereich
+
+Loaded game map with editable boundary and a cyan player marker labelled “Player (on opening)”. Apply saves the outline. / Geladene Spielkarte mit bearbeitbarer Grenze und cyanfarbener Spielermarkierung „Player (on opening)“. Apply speichert den Umriss.
+
+![Project Area / Projektbereich](../screenshots/2.0.1/en/project-area.png)
+
+## Capture status / Stand der Aufnahmen
+
+The English preview series is complete: twelve supplied captures. German versions are optional. Runtime testing remains in progress; this map capture does not confirm a fix for another player's blank-map report. / Die englische Vorschau-Serie ist mit zwölf bereitgestellten Aufnahmen vollständig. Deutsche Bilder sind optional. Der Spieltest läuft weiterhin; die Kartenaufnahme bestätigt keine Lösung für die bei einem anderen Spieler gemeldete leere Karte.
 
 Eight other images in the supplied archive are byte-identical to existing 1.9.1 screenshots. They remain at their historical paths instead of being relabelled as 2.0.1. / Acht weitere Bilder im Archiv sind bytegleich mit vorhandenen 1.9.1-Aufnahmen. Sie bleiben unter ihren bisherigen Pfaden und werden nicht als 2.0.1 neu beschriftet.

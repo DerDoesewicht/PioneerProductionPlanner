@@ -68,7 +68,11 @@ Jede Reihe hat eine beschriftete Zufuhr und einen Ausgangssammler. Die Mengenauf
 
 Navigation und Graph-Bedienung lassen sich einklappen; der Lesemodus schafft mehr Platz. Eine aufgeklappte Maschinengruppe zeigt Aufbau, Mengen und Bandstufen. Dabei wird die erste Reihe in die Ansicht geholt.
 
-Die Projektbereich-Vorschau ermittelt den aktuell gesteuerten lokalen Spieler, aktualisiert dessen Markierung und bietet **Zum Spieler**. Das Zentrieren verändert die gespeicherte Gebietsgrenze nicht. Der gemeldete Fall einer leeren Karte wird noch untersucht; die neue Spielererkennung ist keine bestätigte Lösung für jedes Kartenproblem.
+![Lesemodus mit ausgeblendeter Navigation und Bedienung — englische Oberfläche](screenshots/2.0.1/en/graph-reading.png)
+
+Der Projektbereich zeigt die Spielkarte und eine bearbeitbare Gebietsgrenze. **Show player** zentriert die Ansicht auf die Spielermarkierung; das verändert die gespeicherte Grenze nicht. Im Screenshot ist das cyanfarbene Kreuz als Position beim Öffnen markiert. Erst **Apply** speichert den gezeichneten Umriss. Der gemeldete Fall einer leeren Karte bei einem anderen Spieler wird noch untersucht.
+
+![Projektbereich: Karte, Gebietsgrenze und Spielerposition beim Öffnen — englische Oberfläche](screenshots/2.0.1/en/project-area.png)
 
 ![Graph-Arbeitsbereich mit aufgeklapptem Load-Balancer — englische Oberfläche](screenshots/2.0.1/en/graph-workspace.png)
 

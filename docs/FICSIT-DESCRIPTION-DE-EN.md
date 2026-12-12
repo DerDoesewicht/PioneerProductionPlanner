@@ -62,7 +62,11 @@ Each row has a labelled feed and output collector. Row allocation describes the 
 
 Collapse navigation and graph controls, or use reading mode to give the graph more room. Expand a machine group to see its construction layout, rates and belt tiers; the first row is brought into view.
 
-The project-area preview resolves the current local player, refreshes the player marker and offers **Find player**. Recentring the view does not move the saved project boundary. The reported blank-map case is still under investigation; the new player handling is not a confirmed fix for every map issue.
+![Reading mode with navigation and controls hidden](https://raw.githubusercontent.com/DerDoesewicht/PioneerProductionPlanner/7b7ea1b34eb1ef0a7f878194ae7689c24c2c98fc/screenshots/2.0.1/en/graph-reading.png)
+
+Project Area shows the game map and an editable boundary. **Show player** centres the view on the player marker without moving the saved boundary. In this capture, the cyan cross is labelled as the player position when the panel opened. **Apply** saves the drawn outline. The reported blank-map case on another player’s setup remains under investigation.
+
+![Project Area: map, editable boundary and player position on opening](https://raw.githubusercontent.com/DerDoesewicht/PioneerProductionPlanner/7b7ea1b34eb1ef0a7f878194ae7689c24c2c98fc/screenshots/2.0.1/en/project-area.png)
 
 ![Graph workspace with expanded load-balancer layout](https://raw.githubusercontent.com/DerDoesewicht/PioneerProductionPlanner/66262d65ed74558ea22616f9a38410ab2bcb2394/screenshots/2.0.1/en/graph-workspace.png)
 
@@ -246,7 +250,11 @@ Jede Reihe hat eine beschriftete Zufuhr und einen Ausgangssammler. Die Mengenauf
 
 Navigation und Graph-Bedienung lassen sich einklappen; der Lesemodus schafft mehr Platz. Eine aufgeklappte Maschinengruppe zeigt Aufbau, Mengen und Bandstufen. Dabei wird die erste Reihe in die Ansicht geholt.
 
-Die Projektbereich-Vorschau ermittelt den aktuell gesteuerten lokalen Spieler, aktualisiert dessen Markierung und bietet **Zum Spieler**. Das Zentrieren verändert die gespeicherte Gebietsgrenze nicht. Der gemeldete Fall einer leeren Karte wird noch untersucht; die neue Spielererkennung ist keine bestätigte Lösung für jedes Kartenproblem.
+![Lesemodus mit ausgeblendeter Navigation und Bedienung — englische Oberfläche](https://raw.githubusercontent.com/DerDoesewicht/PioneerProductionPlanner/7b7ea1b34eb1ef0a7f878194ae7689c24c2c98fc/screenshots/2.0.1/en/graph-reading.png)
+
+Der Projektbereich zeigt die Spielkarte und eine bearbeitbare Gebietsgrenze. **Show player** zentriert die Ansicht auf die Spielermarkierung; das verändert die gespeicherte Grenze nicht. Im Screenshot ist das cyanfarbene Kreuz als Position beim Öffnen markiert. Erst **Apply** speichert den gezeichneten Umriss. Der gemeldete Fall einer leeren Karte bei einem anderen Spieler wird noch untersucht.
+
+![Projektbereich: Karte, Gebietsgrenze und Spielerposition beim Öffnen — englische Oberfläche](https://raw.githubusercontent.com/DerDoesewicht/PioneerProductionPlanner/7b7ea1b34eb1ef0a7f878194ae7689c24c2c98fc/screenshots/2.0.1/en/project-area.png)
 
 ![Graph-Arbeitsbereich mit aufgeklapptem Load-Balancer — englische Oberfläche](https://raw.githubusercontent.com/DerDoesewicht/PioneerProductionPlanner/66262d65ed74558ea22616f9a38410ab2bcb2394/screenshots/2.0.1/en/graph-workspace.png)
 

@@ -62,7 +62,11 @@ Jede Reihe hat eine beschriftete Zufuhr und einen Ausgangssammler. Die Mengenauf
 
 Navigation und Graph-Bedienung lassen sich einklappen; der Lesemodus schafft mehr Platz. Eine aufgeklappte Maschinengruppe zeigt Aufbau, Mengen und Bandstufen. Dabei wird die erste Reihe in die Ansicht geholt.
 
-Die Projektbereich-Vorschau ermittelt den aktuell gesteuerten lokalen Spieler, aktualisiert dessen Markierung und bietet **Zum Spieler**. Das Zentrieren verändert die gespeicherte Gebietsgrenze nicht. Der gemeldete Fall einer leeren Karte wird noch untersucht; die neue Spielererkennung ist keine bestätigte Lösung für jedes Kartenproblem.
+![Lesemodus mit ausgeblendeter Navigation und Bedienung — englische Oberfläche](https://raw.githubusercontent.com/DerDoesewicht/PioneerProductionPlanner/7b7ea1b34eb1ef0a7f878194ae7689c24c2c98fc/screenshots/2.0.1/en/graph-reading.png)
+
+Der Projektbereich zeigt die Spielkarte und eine bearbeitbare Gebietsgrenze. **Show player** zentriert die Ansicht auf die Spielermarkierung; das verändert die gespeicherte Grenze nicht. Im Screenshot ist das cyanfarbene Kreuz als Position beim Öffnen markiert. Erst **Apply** speichert den gezeichneten Umriss. Der gemeldete Fall einer leeren Karte bei einem anderen Spieler wird noch untersucht.
+
+![Projektbereich: Karte, Gebietsgrenze und Spielerposition beim Öffnen — englische Oberfläche](https://raw.githubusercontent.com/DerDoesewicht/PioneerProductionPlanner/7b7ea1b34eb1ef0a7f878194ae7689c24c2c98fc/screenshots/2.0.1/en/project-area.png)
 
 ![Graph-Arbeitsbereich mit aufgeklapptem Load-Balancer — englische Oberfläche](https://raw.githubusercontent.com/DerDoesewicht/PioneerProductionPlanner/66262d65ed74558ea22616f9a38410ab2bcb2394/screenshots/2.0.1/en/graph-workspace.png)
 
