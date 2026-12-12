@@ -8,25 +8,57 @@
 
 Pioneer Production Planner verbindet Produktionsketten, Stromplanung und eine persönliche Bauliste direkt im Spiel. Lege deine Ziele fest, prüfe den Graphen und nutze Nebenprodukte für weitere Produktionsschritte.
 
-**Version 1.9.1 · Oberflächenkataloge für 13 Sprachen · Mod-Referenz: `SFPFactoryPlanner`**
+**2.x · Vorschau 2.0.1 · Mod: `SFPFactoryPlanner`**
 
-![Planung mit Produktzielen und Maschineneinstellungen](screenshots/1.9.1/de/planning.png)
+## Vorschau 2.0.1 — Test läuft
 
-## Neu in 1.9.1
+**2.0.0 ist veröffentlicht. 2.0.1 wird noch getestet und wird hier nicht als veröffentlicht oder vollständig abgenommen dargestellt.** Diese Vorschau beschreibt den überarbeiteten 2.x-Ablauf und die Änderungen aus Manifold Fix 1. Neue Spiel-Screenshots werden vorbereitet; die Bilder weiter unten sind ausdrücklich als ältere Oberfläche aus 1.9.1 gekennzeichnet.
 
-- Maximale Produktion und Nettoleistung aus eigenen gelieferten Eingängen berechnen. Anzahl der Leitungen und Menge pro Minute eingeben; mehrfach eingetragene Materialien werden addiert.
-- Zusätzliche Herstellungs- oder Umwandlungsrezepte für einen Eingang wählen, etwa zusätzlichen Schwefel aus Eisenerz und SAM. Gemeinsame Eingangslimits gelten weiterhin.
-- Maschinentakt und eigene Somersloop-Produktionsmultiplikatoren festlegen, etwa 3×, 5× oder 9× für passende Mods. Den erforderlichen Takt gleichmäßig auf Maschinen verteilen, zum Beispiel 340% als zwei Maschinen mit je 170%.
-- Nebenproduktzweige für Produktion oder Strom prüfen und innerhalb des verbleibenden gemeinsamen Ressourcenbudgets ergänzen.
-- Größere Schrift in den Arbeitsbereich-Tabs und lokal gespeicherte UI-Skalierung: Automatik oder 100–200%, begrenzt auf die verfügbare Fenstergröße.
-- Oberflächenkataloge für 13 Sprachen, sprachabhängige Zahlenformate und native Gegenstandsnamen, soweit vorhanden.
-- Optionale Unterstützung für Platform Expansion Program: abbaubare Roh-Biomass, Ausschluss deaktivierter Vanilla-Förderwege und korrekte Behandlung von Forschungsrezepten ohne Produktausgabe. PEP ist keine Pflichtabhängigkeit.
+## Vom Produktionsziel bis zur Bau-Schrittliste
+
+Öffne **Assistent** neben **Projektbereich**. Sechs Schritte führen durch den Plan:
+
+1. **Produkte:** ein oder mehrere Produkte und ihre laufende Ausgabemenge pro Minute wählen.
+2. **Zufuhr:** lieferbare Materialien mit Leitungsanzahl und Menge je Leitung eingeben.
+3. **Bänder und Rohre:** verfügbare Transportstufen für deine Fabrik festlegen.
+4. **Rezepte und Maschinen:** Rezepte, Freischaltungen und Maschinentakte prüfen.
+5. **Verteilung:** Manifold oder Load-Balancer wählen.
+6. **Prüfen und berechnen:** Eingaben kontrollieren, Plan berechnen und Bauschritte ansehen.
+
+60 Eisenplatten/min bedeutet laufende Produktion, nicht 60 Eisenplatten im Lager. Die Stromplanung bleibt ein eigener Arbeitsbereich.
+
+## Das kleinste passende Band verwenden
+
+Die gewählte Bandstufe ist eine Obergrenze. Jede geplante Bandverbindung erhält die kleinste passende verfügbare Stufe für ihre Menge; das Lift-Limit wird ebenfalls berücksichtigt. Für einen Maschinenabzweig mit 50/min genügt Mk.1.
+
+Die Zufuhrprüfung kontrolliert jede einzelne Eingangsleitung. Zwei Mk.2-Eingänge mit **je 240/min sind ungültig**; zwei mit **je 120/min liefern zusammen 240/min**. Für mehr Durchsatz brauchst du zusätzliche Leitungen oder eine höhere Stufe. Kompatible Mod-Transportstufen werden aus den Laufzeitdaten gelesen.
+
+## Manifold und Load-Balancer sind getrennte Modi
+
+| Modus | Aufbau der Zufuhr | Verhalten |
+| --- | --- | --- |
+| Manifold | Durchgehende Linie mit Verteilern nacheinander und seitlichem Maschinenabzweig | Die vorderen Puffer benötigen Füllzeit. Abschnittsmengen beschreiben den eingeschwungenen Betrieb. |
+| Load-Balancer | 1:2-/1:3-Verteilerbaum mit anschließenden einzelnen Maschinenzuführungen | Gleiche Zufuhr je Maschine innerhalb einer Reihe. Zusätzliche untertaktete Maschinen können einen Baum ohne Rückführung ermöglichen. |
+
+**Beispiel: 240 Eisenerz/min, acht normale Schmelzöfen mit 100%, höchstens Mk.2.** Im Manifold-Modus sind das zwei getrennte 120/min-Linien mit je vier Schmelzöfen. Jeder Maschinenabzweig benötigt 30/min und Mk.1. Im Load-Balancer-Modus versorgt ein zweistufiger 1:2-Baum jede Vierergruppe. Eine gemeinsame Leitung für 240/min würde mindestens Mk.3 benötigen.
+
+Die Vorschau 2.0.1 zeichnet beide Verteilungen unterschiedlich und entfernt die irreführende pauschale Gleichverteilung aus den allgemeinen Transporthinweisen. Kleine Rundungsfehler an Maschinen-/Leitungsgrenzen erzeugen keine unnötigen Zusatzleitungen; echte Kapazitätsgrenzen gelten weiterhin.
+
+Jede Reihe hat eine beschriftete Zufuhr und einen Ausgangssammler. Die Mengenaufteilung beschreibt die benötigte Versorgung; sie baut kein vorgelagertes Netz automatisch. Rohrdruck, Förderhöhe und Anlaufverhalten hängen vom tatsächlichen Aufbau ab. Band-Balancierung gilt nicht für Flüssigkeiten.
+
+## Mehr Platz für Graph und Bauplatz
+
+Navigation und Graph-Bedienung lassen sich einklappen; der Lesemodus schafft mehr Platz. Eine aufgeklappte Maschinengruppe zeigt Aufbau, Mengen und Bandstufen. Dabei wird die erste Reihe in die Ansicht geholt.
+
+Die Projektbereich-Vorschau ermittelt den aktuell gesteuerten lokalen Spieler, aktualisiert dessen Markierung und bietet **Zum Spieler**. Das Zentrieren verändert die gespeicherte Gebietsgrenze nicht. Der gemeldete Fall einer leeren Karte wird noch untersucht; die neue Spielererkennung ist keine bestätigte Lösung für jedes Kartenproblem.
 
 ## Nach deinen Zielen planen
 
 Plane mehrere Produkte gemeinsam oder berechne die Produktion anhand verfügbarer Ressourcen. Prüfe Maschinenanzahl, Takt, Strombedarf und Baumaterialien. Wähle alternative Rezepte, nutze den Freischaltungsfilter und passe die Produktionsverstärkung an, sofern unterstützt.
 
 Die Transporteinstellungen umfassen Förderbänder, Lifte und Pipelines. Kompatible Stufen werden aus dem laufenden Spiel ermittelt. Die Transportangaben sind Planungsschätzungen und keine Vermessung bereits gebauter Strecken.
+
+*Ältere Oberfläche: Version 1.9.1.*
 
 ![Ressourcen, Baukosten und Transportschätzungen](screenshots/1.9.1/de/resources.png)
 
@@ -36,6 +68,8 @@ Die Transporteinstellungen umfassen Förderbänder, Lifte und Pipelines. Kompati
 
 Mit ausgeglichenen Taktraten verteilst du die benötigte Leistung gleichmäßig, statt die ersten Maschinen am gewählten Maximum und eine letzte Maschine langsamer laufen zu lassen. Produktionsgebäude können unterstützte Verstärkung nutzen. Stromgeneratoren lassen sich übertakten, werden aber nicht durch Somersloops verstärkt.
 
+*Ältere Oberfläche: Version 1.9.1.*
+
 ![Maschinenübersicht mit geplanten Gebäuden, Taktraten und Strombedarf](screenshots/1.9.1/de/machines.png)
 
 ## Jeden Produktionsschritt verstehen
@@ -44,7 +78,11 @@ Verfolge Materialflüsse von links nach rechts, vergrößere einzelne Maschinenk
 
 Ein übernommenes Rezept wird zur manuellen Vorgabe für dieses Produkt im gesamten Plan. Anschließend wird die Produktionskette neu berechnet.
 
+*Ältere Oberfläche: Version 1.9.1.*
+
 ![Übersicht eines Produktionsgraphen von links nach rechts](screenshots/1.9.1/de/graph-overview.png)
+
+*Ältere Oberfläche: Version 1.9.1.*
 
 ![Maschinenkarte mit Materialmengen, Maschinenanzahl und Strombedarf](screenshots/1.9.1/de/graph-detail.png)
 
@@ -54,7 +92,11 @@ Wähle ein Nebenprodukt im Graphen oder öffne den Bereich für Nebenprodukte, u
 
 Vorschläge und hinzugefügte Verarbeitungszweige werden optisch getrennt dargestellt. So bleiben die ursprüngliche Produktionskette und ihre Erweiterungen erkennbar.
 
+*Ältere Oberfläche: Version 1.9.1.*
+
 ![Anklickbarer Verarbeitungsvorschlag bei einem Nebenprodukt](screenshots/1.9.1/de/byproduct-suggestions.png)
+
+*Ältere Oberfläche: Version 1.9.1.*
 
 ![Verarbeitungsvorschläge in der Nebenproduktliste](screenshots/1.9.1/de/byproduct-list.png)
 
@@ -63,6 +105,8 @@ Ergänzte Zweige werden über die Nebenproduktauswahl geändert; ihr Rezeptdialo
 ## Stromversorgung mitplanen
 
 Wähle Generatoren und Brennstoffe, lege die gewünschte Nettoleistung und Reserve fest oder übernimm den berechneten Fabrikbedarf. Berücksichtige die Brennstoffproduktion und deren Eigenverbrauch und berechne die maximal mögliche Nettoleistung unter den gewählten Bedingungen.
+
+*Ältere Oberfläche: Version 1.9.1.*
 
 ![Stromplanung mit Generatoren, Brennstoffen und Nettoleistung](screenshots/1.9.1/de/power-planning.png)
 
@@ -80,7 +124,11 @@ Lade oder berechne deinen Plan jederzeit. **Starte das Bauprojekt erst am tatsä
 
 Der Baufortschritt gilt pro Spieler, auch bei gemeinsam genutzten Planentwürfen. Die Erkennung zählt Gebäude; Takt und Produktionsverstärkung bleiben Einstellungen, die du selbst an den Maschinen vornehmen musst.
 
+*Ältere Oberfläche: Version 1.9.1.*
+
 ![Persönliche Bauliste mit Bereichserkennung und manuellen Fortschrittsreglern](screenshots/1.9.1/de/build-list.png)
+
+*Ältere Oberfläche: Version 1.9.1.*
 
 ![Baulisten-HUD beim Aufbau der Fabrik](screenshots/1.9.1/de/build-hud.png)
 
@@ -88,7 +136,7 @@ Der Baufortschritt gilt pro Spieler, auch bei gemeinsam genutzten Planentwürfen
 
 1. Installiere Pioneer Production Planner über den Satisfactory Mod Manager.
 2. Öffne den Planner mit deinem eingestellten Tastenkürzel oder mit `/sfpplanner open` im Chat. Mit `/sfpplanner hotkey reset` stellst du bei Bedarf das Standardkürzel wieder her.
-3. Wähle Produkte und Mengen, prüfe Rezepte und Einstellungen und starte die Berechnung.
+3. Öffne im 2.x-Ablauf **Assistent** und folge Produkte → Zufuhr → Bänder und Rohre → Rezepte und Maschinen → Verteilung → Prüfen und berechnen.
 4. Kontrolliere Graph, Ressourcen und Strombedarf. Speichere deinen Plan.
 5. Starte das Bauprojekt am Bauplatz und blende bei Bedarf das HUD ein.
 
@@ -104,9 +152,9 @@ Endproduktmengen legen fest, was die Fabrik liefern soll. Um stattdessen den Ver
 
 Rezepte und kompatible Maschinendaten werden aus dem laufenden Spiel gelesen. Die Screenshots zeigen Beispiele aus einem laufenden Spiel. Installierte Mods können weitere Rezepte und Maschinen ergänzen; sie sind nicht für jeden Plan erforderlich. Die Unterstützung hängt von den Daten der jeweiligen Mod ab. Von Mods gelieferte Gegenstandsnamen können in ihrer ursprünglichen Sprache bleiben.
 
-Im Mehrspielermodus müssen Clients und Server passende **1.9.1**-Pakete verwenden. Planentwürfe können geteilt werden; persönliche Ansichten und Baufortschritte bleiben beim jeweiligen Spieler.
+Im Mehrspielermodus müssen Clients und Server dieselbe Mod-Version verwenden. Planentwürfe können geteilt werden; persönliche Ansichten und Baufortschritte bleiben beim jeweiligen Spieler.
 
-Die Oberfläche folgt der Spielsprache: Deutsch, Englisch, Französisch, Italienisch, Spanisch (Spanien), Japanisch, Koreanisch, Polnisch, Portugiesisch (Brasilien), Russisch, vereinfachtes und traditionelles Chinesisch sowie Ukrainisch. Öffne den Planner nach einem Sprachwechsel erneut. Andere Mods müssen eigene übersetzte Gegenstandsnamen bereitstellen.
+Die Oberfläche folgt der Spielsprache: Deutsch, Englisch, Französisch, Italienisch, Spanisch (Spanien), Japanisch, Koreanisch, Polnisch, Portugiesisch (Brasilien), Russisch, vereinfachtes und traditionelles Chinesisch sowie Ukrainisch. Öffne den Planner nach einem Sprachwechsel erneut. Neue Vorschau-Bedienelemente enthalten derzeit deutsche und englische Texte; die bisherigen Sprachkataloge garantieren keine vollständige Übersetzung aller neuen Elemente. Andere Mods müssen eigene übersetzte Gegenstandsnamen bereitstellen.
 
 Die optionale PEP-Anbindung richtet sich nach den untersuchten Produktionsdaten aus PEP 1.1.5. Forschungsfortschritt, Kiosk-Aufgaben und Kartensysteme bleiben bei PEP; dafür gibt es keinen eigenen Forschungsplanungsmodus. Modkombinationen und Sitzungseinstellungen können die verfügbaren Daten verändern.
 
@@ -121,3 +169,4 @@ Die Entwicklung erfolgte mit KI-Unterstützung. Das neue Logo wurde mit KI erste
 ## Aus dem Quellcode bauen
 
 [BUILDING.md](BUILDING.md) beschreibt die Windows-/Alpakit-Paketierung und die unabhängigen Logiktests. Änderungen stehen in [CHANGELOG.md](CHANGELOG.md).
+

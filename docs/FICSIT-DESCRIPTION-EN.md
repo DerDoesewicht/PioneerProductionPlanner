@@ -4,25 +4,55 @@
 
 Pioneer Production Planner brings production chains, power planning and a personal build checklist into the game. Set your targets, explore the graph and turn useful by-products into the next production step.
 
-**Version 1.9.1 · UI catalogs for 13 languages · Mod reference: `SFPFactoryPlanner`**
+## 2.0.1 preview — testing in progress
 
-![Planning with production targets and machine settings](https://raw.githubusercontent.com/DerDoesewicht/PioneerProductionPlanner/main/screenshots/1.9.1/en/planning.png)
+**2.0.0 is published. 2.0.1 is being tested and is not presented here as a released or fully validated build.** This preview documents the updated 2.x planning workflow and the Manifold Fix 1 changes. New in-game screenshots are being prepared; screenshots below are explicitly labelled as the older 1.9.1 interface.
 
-## What is new in 1.9.1
+## From a production goal to a build checklist
 
-- Plan maximum production and net power from your own supplied inputs. Enter the number of input lines and their rate; repeated materials are added together.
-- Choose additional production or conversion recipes for a supplied material, such as making extra sulfur from iron ore and SAM. Shared input limits still apply.
-- Set machine clock speeds and custom Somersloop production multipliers, including values such as 3×, 5× or 9× for compatible mods. Balance the required clock across machines, for example 340% as two machines at 170%.
-- Preview and add by-product production or power branches using the remaining shared resource budget.
-- Larger workspace-tab text and a locally saved UI scale selector: Automatic or 100–200%, limited to fit the available window.
-- Interface catalogs for 13 languages, language-aware number formatting and native game item names where available.
-- Optional Platform Expansion Program integration: mineable Raw Biomass, exclusion of disabled vanilla extraction routes and correct handling of research recipes with zero product output. PEP is not required.
+Open **Assistant**, beside **Project Area**, for six steps:
+
+1. **Products:** choose one or more products and their continuous output per minute.
+2. **Supply:** enter the materials you can deliver, with line count and rate per line.
+3. **Belts and pipes:** set the transport tiers available to your factory.
+4. **Recipes and machines:** review recipes, unlocks and machine clocks.
+5. **Distribution:** choose Manifold or Load Balancer.
+6. **Review and calculate:** check the inputs, then calculate the plan and inspect its construction steps.
+
+A target such as 60 iron plates/min means continuous production, not 60 plates in storage. The production assistant does not replace the separate power-planning workspace.
+
+## Use the smallest suitable belt
+
+Your selected belt tier is a maximum. Each planned belt connection uses the smallest eligible tier that can carry its required rate, also respecting the lift limit. A 50/min machine branch can use Mk.1; it does not need your fastest unlocked belt.
+
+Supply validation checks each incoming line. Two Mk.2 inputs at **240/min each are invalid**; two at **120/min each supply 240/min total**. More capacity requires more physical lines or a higher tier. Compatible modded transport tiers are read from the runtime catalog.
+
+## Manifold and Load Balancer are separate modes
+
+| Mode | Input layout | What to expect |
+| --- | --- | --- |
+| Manifold | One continuous line with sequential splitters and a side branch to each machine | Upstream buffers need time to fill. Segment rates describe steady-state consumption. |
+| Load Balancer | A 2-way/3-way splitter tree followed by independent machine feeds | Equal feed per machine within a row. Extra underclocked machines may be proposed to avoid feedback loops. |
+
+**Example: 240 iron ore/min, eight standard smelters at 100%, Mk.2 maximum.** Manifold mode needs two separate 120/min lines with four smelters each. Each machine consumes 30/min and its branch fits Mk.1. Load Balancer mode uses a two-level binary tree for each four-machine group. A single shared 240/min belt would require at least Mk.3.
+
+The 2.0.1 preview draws these as different topologies and removes the misleading equal-supply label from generic transport advice. It also handles tiny rounding errors at machine/line boundaries without ignoring real capacity limits.
+
+Each row has a labelled feed and output collector. Row allocation describes the required supply; it is not an automatically constructed upstream network. Pipe pressure, head lift and startup behaviour still depend on your actual build. Belt balancing does not apply to fluids.
+
+## More space for the graph and build site
+
+Collapse navigation and graph controls, or use reading mode to give the graph more room. Expand a machine group to see its construction layout, rates and belt tiers; the first row is brought into view.
+
+The project-area preview resolves the current local player, refreshes the player marker and offers **Find player**. Recentring the view does not move the saved project boundary. The reported blank-map case is still under investigation; the new player handling is not a confirmed fix for every map issue.
 
 ## Plan around your goals
 
 Plan several products together or work from available resource limits. Review machine counts, clock speeds, power demand and construction materials. Select alternative recipes, use the unlock filter and adjust production amplification where supported.
 
 Transport settings include belts, lifts and pipelines, with compatible tiers discovered from the running game. Transport figures are planning estimates, not a measurement of routes you have built.
+
+*Earlier interface: version 1.9.1.*
 
 ![Resources, construction costs and transport estimates](https://raw.githubusercontent.com/DerDoesewicht/PioneerProductionPlanner/main/screenshots/1.9.1/en/resources.png)
 
@@ -32,6 +62,8 @@ Open a machine card in **Machine Settings** to choose its variant, clock and pro
 
 Use balanced clocks to distribute the required load evenly instead of running the first machines at the selected maximum and leaving one slower remainder. Production buildings can use supported amplification; power generators can be overclocked but are not Somersloop-amplified.
 
+*Earlier interface: version 1.9.1.*
+
 ![Machine overview with planned buildings, clocks and power](https://raw.githubusercontent.com/DerDoesewicht/PioneerProductionPlanner/main/screenshots/1.9.1/en/machines.png)
 
 ## Understand every production step
@@ -40,7 +72,11 @@ Follow material flows from left to right, zoom into machine cards and arrange th
 
 Applying a recipe creates a manual override for that product throughout the plan and recalculates the production chain.
 
+*Earlier interface: version 1.9.1.*
+
 ![Left-to-right overview of a production graph](https://raw.githubusercontent.com/DerDoesewicht/PioneerProductionPlanner/main/screenshots/1.9.1/en/graph-overview.png)
+
+*Earlier interface: version 1.9.1.*
 
 ![Detailed machine card with material rates, machine count and power](https://raw.githubusercontent.com/DerDoesewicht/PioneerProductionPlanner/main/screenshots/1.9.1/en/graph-detail.png)
 
@@ -50,7 +86,11 @@ Select a by-product in the graph or open the by-products section to explore comp
 
 Proposals and added processing branches are visually separated so you can distinguish the original production chain from its extensions.
 
+*Earlier interface: version 1.9.1.*
+
 ![Clickable processing suggestion beside a by-product](https://raw.githubusercontent.com/DerDoesewicht/PioneerProductionPlanner/main/screenshots/1.9.1/en/byproduct-suggestions.png)
+
+*Earlier interface: version 1.9.1.*
 
 ![By-product processing suggestions in the dedicated list](https://raw.githubusercontent.com/DerDoesewicht/PioneerProductionPlanner/main/screenshots/1.9.1/en/byproduct-list.png)
 
@@ -59,6 +99,8 @@ Added branches are changed through the by-product selection; their graph recipe 
 ## Plan power alongside production
 
 Choose generators and fuels, set the desired net output and reserve, or use the factory's calculated demand. Include the fuel production chain and its own consumption, and calculate the maximum possible net power for the selected constraints.
+
+*Earlier interface: version 1.9.1.*
 
 ![Power planning with generator, fuel and net output settings](https://raw.githubusercontent.com/DerDoesewicht/PioneerProductionPlanner/main/screenshots/1.9.1/en/power-planning.png)
 
@@ -76,7 +118,11 @@ Load or calculate a plan whenever you like. **Start the build project at the act
 
 Build progress belongs to each player, including when a plan design is shared. Machine detection counts buildings; clock and amplification settings remain instructions to configure yourself.
 
+*Earlier interface: version 1.9.1.*
+
 ![Personal build list with area detection and manual progress controls](https://raw.githubusercontent.com/DerDoesewicht/PioneerProductionPlanner/main/screenshots/1.9.1/en/build-list.png)
+
+*Earlier interface: version 1.9.1.*
 
 ![Build checklist HUD while constructing the factory](https://raw.githubusercontent.com/DerDoesewicht/PioneerProductionPlanner/main/screenshots/1.9.1/en/build-hud.png)
 
@@ -84,7 +130,7 @@ Build progress belongs to each player, including when a plan design is shared. M
 
 1. Install Pioneer Production Planner through Satisfactory Mod Manager.
 2. Open the planner with your configured shortcut or enter `/sfpplanner open` in chat. Use `/sfpplanner hotkey reset` if you need to restore the default shortcut.
-3. Choose your products and rates, check recipes and settings, then calculate.
+3. In the 2.x workflow, open **Assistant** and follow Products → Supply → Belts and pipes → Recipes and machines → Distribution → Review and calculate.
 4. Inspect the graph, resources and power needs. Save the plan when you are ready.
 5. At your build site, start the build project and enable the HUD if wanted.
 
@@ -100,9 +146,9 @@ Final-product rates describe what the factory should deliver. To limit what the 
 
 Recipes and compatible machine data are read from the running game. The screenshots show examples from an active game. Installed mods may add other recipes and machines; they are not required for every plan. Support depends on the data exposed by each mod, and mod-provided item names may retain their original language.
 
-For multiplayer, clients and server must use matching **1.9.1** packages. Plan designs can be shared while personal views and build progress stay with each player.
+For multiplayer, clients and server must use matching mod versions. Plan designs can be shared while personal views and build progress stay with each player.
 
-The UI follows the game language: English, German, French, Italian, Spanish (Spain), Japanese, Korean, Polish, Portuguese (Brazil), Russian, Simplified Chinese, Traditional Chinese and Ukrainian. Reopen the planner after changing language. Other mods must supply their own localized item names.
+The UI follows the game language: English, German, French, Italian, Spanish (Spain), Japanese, Korean, Polish, Portuguese (Brazil), Russian, Simplified Chinese, Traditional Chinese and Ukrainian. Reopen the planner after changing language. New preview controls currently include German and English wording; the older UI catalogs do not guarantee complete translation of every new control. Other mods must supply their own localized item names.
 
 PEP support is optional and targets the production data inspected in PEP 1.1.5. Its science research progress, kiosk tasks and map systems remain controlled by PEP; they are not a separate research-planning mode. Installed mod combinations and session settings can change the available data.
 
@@ -113,3 +159,5 @@ Found a problem? [Open an issue](https://github.com/DerDoesewicht/PioneerProduct
 ## Development
 
 Development used AI assistance. The new logo was generated with AI. The screenshots show the in-game interface.
+
+
